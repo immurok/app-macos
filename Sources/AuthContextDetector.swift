@@ -21,8 +21,10 @@ struct AuthContextDetector {
         "company.thebrowser.Browser", "org.mozilla.firefox",
     ]
 
-    func detect() -> AuthContext {
-        let items = AutomationStore.shared.enabledItems()
+    /// - Parameter only: 只在这些条目里检测（Automation 页的测试按钮用，针对单个条目）；
+    ///   nil = 全部 enabled 条目（真实指纹路径）。
+    func detect(only: [AutomationItem]? = nil) -> AuthContext {
+        let items = only ?? AutomationStore.shared.enabledItems()
         // Touch ID auto-fill 条目走 localAuthDialog() 专用路径（要先按「使用密码…」），不参与通用检测。
         let appItems = items.filter { $0.targetKind == .app && !$0.isTouchIDAutoFill }
         let extItems = items.filter { $0.targetKind == .browserExtension }

@@ -1,0 +1,63 @@
+import AppKit
+import ApplicationServices
+import AuthInjectionKit
+
+/// Automation 条目的「注入 + 提交」步骤。真实指纹路径（AppDelegate.handleFingerprintMatch）和
+/// Automation 页的测试按钮（AutomationTester）共用这一份，测试跑的就是真实路径的代码。
+enum AutomationInjection {
+
+    /// 把条目的密码注入已识别的密码框并按条目策略提交。条目没存密码返回 false（未做任何输入）。
+    @MainActor @discardableResult
+    static func injectSecret(item: AutomationItem, field: AXUIElement, sheet: AXUIElement) -> Bool {
+        guard let pw = ImmurokSecurity.shared.loadSecret(service: item.secretService) else { return false }
+        LogManager.shared.log("[inject] secure field (\(item.name)) strategy=\(item.submitStrategy)")
+        let injector = AuthInjector()
+        injector.focus(field)
+        injector.inject(pw, into: field)
+        // rightArrow(1Password) / belowButton(Bitwarden) 是 Chromium 网页表单：需专用提交
+        //（鼠标点击解锁按钮，SEI 拦回车、AXPress 空操作）+ 稍长延时；Apple 原生框走通用 submit。
+        let isWeb = (item.submitStrategy == .rightArrow || item.submitStrategy == .belowButton)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isWeb ? 0.3 : 0.15)) {
+            switch item.submitStrategy {
+            case .rightArrow:  injector.submitOnePassword(field: field, container: sheet)
+            case .belowButton: injector.submitBitwarden(field: field, container: sheet)
+            default:           injector.submit(container: sheet, field: field)
+            }
+        }
+        return true
+    }
+
+    /// 向 coreautha 密码页注入登录密码并点默认按钮。
+    static func injectLocalAuthPassword(_ pw: String, field: AXUIElement, window: AXUIElement) {
+        let injector = AuthInjector()
+        injector.focus(field)
+        injector.inject(pw, into: field)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            injector.submit(container: window, field: field)
+        }
+    }
+
+    /// 按下「使用密码…」后轮询密码框出现（实测 <300ms 原地切换），出现即注入。
+    /// 每 100ms 一次、最多 1.5s；超时或对话框消失/签名不过则放弃，不做任何输入。
+    /// `completion(true)` 在注入那一刻回调，`false` 表示放弃。
+    static func awaitLocalAuthPasswordField(_ pw: String, attempt: Int = 0, completion: @escaping (Bool) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            switch AuthContextDetector().localAuthDialog() {
+            case .ready(let field, let window):
+                let ms = (attempt + 1) * 100
+                Task { @MainActor in
+                    LogManager.shared.log("LocalAuthentication password page ready (+\(ms)ms) → inject login password")
+                }
+                completion(true)
+                injectLocalAuthPassword(pw, field: field, window: window)
+            case .touchID where attempt < 14:
+                awaitLocalAuthPasswordField(pw, attempt: attempt + 1, completion: completion)
+            default:
+                Task { @MainActor in
+                    LogManager.shared.log("LocalAuthentication password page did not appear → give up")
+                }
+                completion(false)
+            }
+        }
+    }
+}

@@ -126,7 +126,10 @@ private struct AutomationRow: View {
     let onEdit: () -> Void
     let onSetPassword: () -> Void
     let onToggle: (Bool) -> Void
+    @ObservedObject private var tester = AutomationTester.shared
+    @State private var hovering = false
 
+    private var displayName: String { item.name.isEmpty ? "automation.unnamed".localized : item.name }
     private var hasPassword: Bool { store.hasPassword(item) }
     /// 用登录密码的条目，修改入口在「功能 > 屏幕解锁」，这里只保留未配置时的设置入口。
     /// Touch ID auto-fill 完全复用系统登录密码，任何时候都不显示密码按钮。
@@ -154,6 +157,10 @@ private struct AutomationRow: View {
 
                     Spacer()
 
+                    // 测试按钮：悬停才出现（测试进行中常驻，方便取消）。用透明度而不是条件插入，行内不跳动。
+                    testButton
+                        .opacity(hovering || tester.isRunning(item) ? 1 : 0)
+                        .allowsHitTesting(hovering || tester.isRunning(item))
                     if showsPasswordButton {
                         let label = hasPassword ? "automation.changePassword".localized : "automation.setPassword".localized
                         iconButton("key", label: label, action: onSetPassword)
@@ -171,9 +178,78 @@ private struct AutomationRow: View {
                 if item.enabled && !hasPassword {
                     Text("automation.needPassword".localized).font(.caption).foregroundColor(.orange)
                 }
+                if let phase = tester.phase(for: item) {
+                    testStatus(phase)
+                }
             }
             .padding(4)
         }
+        .onHover { hovering = $0 }
+    }
+
+    /// 模拟一次指纹触摸，只测这一个条目。不需要设备：没连接、没配对、没录指纹都能用。
+    /// 条目要先启用（启用即保证已存密码）。
+    @ViewBuilder private var testButton: some View {
+        if tester.isRunning(item) {
+            pillButton("stop.fill", title: "alert.cancel".localized,
+                       help: "automation.test.cancel".localized) { tester.cancel() }
+        } else {
+            pillButton("hand.tap", title: "automation.test.button".localized,
+                       help: (item.enabled ? "automation.test" : "automation.test.needEnable").localized) {
+                tester.start(item)
+            }
+            .disabled(!item.enabled)
+        }
+    }
+
+    /// 图标 + 文字 + 圆角描边框。比行内的纯图标按钮大，好点。
+    private func pillButton(_ systemName: String, title: String, help: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemName).font(.system(size: 11))
+                Text(title).font(.system(size: 12))
+            }
+            .foregroundColor(.accentColor)
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.1)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.accentColor.opacity(0.5), lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+    }
+
+    @ViewBuilder private func testStatus(_ phase: AutomationTester.Phase) -> some View {
+        switch phase {
+        case .searching:
+            statusLine("automation.test.searching".localized(displayName), color: .secondary, spinner: true)
+        case .waiting(let remaining):
+            statusLine("automation.test.waiting".localized(displayName, remaining), color: .secondary, spinner: true)
+        case .verifying:
+            statusLine("automation.test.verifying".localized, color: .secondary, spinner: true)
+        case .success:
+            statusLine("automation.test.success".localized, color: .green, icon: "checkmark.circle.fill")
+        case .stillPresent:
+            statusLine("automation.test.stillPresent".localized, color: .orange, icon: "exclamationmark.triangle.fill")
+        case .notFound:
+            statusLine("automation.test.notFound".localized(AutomationTester.waitSeconds, displayName),
+                       color: .orange, icon: "exclamationmark.triangle.fill")
+        case .noAccessibility:
+            statusLine("automation.test.noAccessibility".localized, color: .orange, icon: "exclamationmark.triangle.fill")
+        case .noPassword:
+            statusLine("automation.needPassword".localized, color: .orange, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    private func statusLine(_ text: String, color: Color, icon: String? = nil, spinner: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            if spinner { ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 12, height: 12) }
+            if let icon { Image(systemName: icon).foregroundColor(color) }
+            Text(text).foregroundColor(color).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
     }
 
     /// 删除会连同该条目存的密码一起清掉且不可恢复，先文字确认。

@@ -2413,6 +2413,25 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
+        // 固件 1.9.0 起，同一种拒绝改回 [PAIR_INIT][0xFF]（long_op_reject），不再是
+        // 裸 0xE1。它在等按键阶段是通知，不是 PAIR_INIT 的应答：长度不够 34，上面
+        // 的公钥分支不认，原来一路漏到 45s 外层超时，报成「没有按下按钮」，自动
+        // 重试也没走到。make_key 本身失败时固件回的也是这两个字节，分不开；链路
+        // 拒绝是实际会遇到的那一种，按它处理，重试对两者都合理。
+        // WAIT_BUTTON 是直接应答，正常不会到这里；重发时可能到，排除掉。
+        if data[0] == ImmurokCommand.pairInit.rawValue && data.count == 2,
+           data[1] != ImmurokStatus.errWaitButton.rawValue,
+           let cb = self.pendingPairButton {
+            let code = data[1]
+            NSLog("BLEManager: PAIR_INIT aborted by device during button wait: 0x%02x", code)
+            Task { @MainActor in
+                LogManager.shared.log("Pairing aborted by device after button press (0x\(String(format: "%02x", code)))")
+            }
+            self.pendingPairButton = nil
+            cb(.failure(code == ImmurokStatus.errUnknown.rawValue ? .linkParams : .generic))
+            return
+        }
+
         // Long-press lock-screen request from device (no payload, single byte).
         // Independent of any preceding 0x21 — AppDelegate decides whether to
         // ignore (screen already locked) or execute (screen unlocked).
