@@ -58,6 +58,9 @@ public enum MainButtonSelector {
         return cancelTitles.contains(t)
     }
 
+    /// 与 `pick` 同一套"取消"类标题判定，供 LocalAuthPageClassifier 复用。
+    public static func isCancelTitle(_ title: String?) -> Bool { isCancel(title) }
+
     private static func isConfirm(_ title: String?) -> Bool {
         guard let t = normalized(title) else { return false }
         return confirmKeywords.contains { t.contains($0) }
