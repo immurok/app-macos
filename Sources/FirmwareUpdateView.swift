@@ -1,4 +1,6 @@
 import SwiftUI
+import UniformTypeIdentifiers
+import FirmwareUpdateKit
 
 /// 把承载它的 NSWindow 设为指定层级（用于让软件更新窗口浮在最前）。
 /// SwiftUI 的 Window 没有直接设 level 的 API，借 NSViewRepresentable 抓宿主窗口。
@@ -22,6 +24,7 @@ struct SoftwareUpdateView: View {
     @ObservedObject private var fwService: FirmwareUpdateService
     @ObservedObject private var appService: AppUpdateService
     @State private var showingUpgradeConfirm = false
+    @State private var pendingUpload: PendingUpload?
 
     init(viewModel: AppViewModel) {
         self._viewModel = ObservedObject(wrappedValue: viewModel)
@@ -185,8 +188,12 @@ struct SoftwareUpdateView: View {
                     Text("fwupdate.error.notconnected".localized)
                         .foregroundColor(.orange)
                 }
-                Button("fwupdate.check".localized) { fwService.checkIfDue(force: true) }
-                    .disabled(!viewModel.isDeviceConnected)
+                HStack {
+                    Button("fwupdate.check".localized) { fwService.checkIfDue(force: true) }
+                        .disabled(!viewModel.isDeviceConnected)
+                    Spacer()
+                    uploadFirmwareButton
+                }
             }
 
         case .checking:
@@ -244,8 +251,66 @@ struct SoftwareUpdateView: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red)
                     Text(msg).foregroundColor(.red)
                 }
-                Button("fwupdate.check".localized) { fwService.checkIfDue(force: true) }
+                HStack {
+                    Button("fwupdate.check".localized) { fwService.checkIfDue(force: true) }
+                    Spacer()
+                    uploadFirmwareButton
+                }
             }
         }
     }
+
+    /// 手动选择本地 .imfw 推送到设备（与「检查更新」同一行，靠右）。
+    /// 选完文件先弹版本信息，确认后才开始推送。
+    private var uploadFirmwareButton: some View {
+        Button("fwupdate.upload".localized) { pickFirmware() }
+            .disabled(!viewModel.isDeviceConnected)
+            .alert(pendingUpload?.title ?? "", isPresented: Binding(
+                get: { pendingUpload != nil },
+                set: { if !$0 { pendingUpload = nil } }
+            ), presenting: pendingUpload) { p in
+                Button("alert.cancel".localized, role: .cancel) { }
+                Button("fwupdate.upgrade".localized) { fwService.uploadLocalPackage(at: p.url) }
+            } message: { p in
+                Text(p.message)
+            }
+    }
+
+    private func pickFirmware() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if let type = UTType(filenameExtension: "imfw") {
+            panel.allowedContentTypes = [type]
+        }
+        // 本窗口是 .floating 层级，面板要压在它上面
+        panel.level = .modalPanel
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        // 不是合法 .imfw 就不弹确认，直接交给 service 报校验失败
+        guard let data = try? Data(contentsOf: url),
+              (try? IMFWPackage(data: data)) != nil else {
+            fwService.uploadLocalPackage(at: url)
+            return
+        }
+        // 包头不带固件版本（固件体是密文），目标版本只能从文件名里认，如 fw-1.9.1.xxxx-r.imfw
+        let name = url.lastPathComponent
+        let target = name.range(of: #"\d+\.\d+\.\d+"#, options: .regularExpression)
+            .map { String(name[$0]) }
+        let current = viewModel.firmwareVersion.map { "v\($0)" } ?? "—"
+        let size = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+        let info = "fwupdate.upload.confirm.info".localized(
+            current, target.map { "v\($0)" } ?? "fwupdate.upload.unknown".localized, name, size)
+        pendingUpload = PendingUpload(
+            url: url,
+            title: target.map { "fwupdate.confirm.title".localized($0) }
+                ?? "fwupdate.upload.confirm.title".localized,
+            message: info + "\n\n" + "fwupdate.confirm.message".localized)
+    }
+}
+
+private struct PendingUpload {
+    let url: URL
+    let title: String
+    let message: String
 }

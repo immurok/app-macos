@@ -1,3 +1,4 @@
+import Carbon
 import AppKit
 import CoreBluetooth
 import ApplicationServices
@@ -910,27 +911,54 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Lock the macOS user session.
-    /// Uses CGSession's `-suspend` action which is the same operation triggered
-    /// by Ctrl-Cmd-Q, requires no admin privileges, and ignores user-customized
-    /// keyboard shortcuts.
+    /// 首选 login.framework 的私有函数 SACLockScreenImmediate：直接锁屏，不经过
+    /// 键盘事件，所以不受键盘布局、用户改键、辅助功能权限影响。
+    /// （旧实现调的 CGSession 在 macOS 11 起已不存在，实际一直落到按键兜底；
+    /// 而兜底发的是固定虚拟键码 0x0C，在 Dvorak 下是 '，系统收到 Ctrl-Cmd-' 不锁屏。）
     private func lockScreen() {
-        let cgSession = "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: cgSession)
-        process.arguments = ["-suspend"]
-        do {
-            try process.run()
-        } catch {
-            NSLog("lockScreen: CGSession failed (%@), falling back to keystroke", error.localizedDescription)
-            // Fallback: synthesize Ctrl-Cmd-Q. May fail if user has rebound
-            // the shortcut or doesn't have accessibility permission.
-            let src = CGEventSource(stateID: .hidSystemState)
-            let down = CGEvent(keyboardEventSource: src, virtualKey: 0x0C /* Q */, keyDown: true)
-            let up = CGEvent(keyboardEventSource: src, virtualKey: 0x0C, keyDown: false)
-            down?.flags = [.maskCommand, .maskControl]
-            up?.flags = [.maskCommand, .maskControl]
-            down?.post(tap: .cghidEventTap)
-            up?.post(tap: .cghidEventTap)
+        typealias LockFn = @convention(c) () -> Int32
+        if let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW),
+           let sym = dlsym(handle, "SACLockScreenImmediate") {
+            let rc = unsafeBitCast(sym, to: LockFn.self)()
+            if rc == 0 { return }
+            NSLog("lockScreen: SACLockScreenImmediate returned %d, falling back to keystroke", rc)
+        } else {
+            NSLog("lockScreen: SACLockScreenImmediate unavailable, falling back to keystroke")
+        }
+        Task { @MainActor in LogManager.shared.log("Lock: private API failed, using Ctrl-Cmd-Q fallback") }
+        // 兜底：合成 Ctrl-Cmd-Q。系统按字符匹配快捷键，所以要按当前布局找出
+        // 打出 "q" 的那个键码，不能写死 QWERTY 的 0x0C。用户改过快捷键或没给
+        // 辅助功能权限时仍会失败。
+        let key = Self.virtualKey(producing: "q") ?? 0x0C
+        let src = CGEventSource(stateID: .hidSystemState)
+        let down = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true)
+        let up = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)
+        down?.flags = [.maskCommand, .maskControl]
+        up?.flags = [.maskCommand, .maskControl]
+        down?.post(tap: .cghidEventTap)
+        up?.post(tap: .cghidEventTap)
+    }
+
+    /// 在当前键盘布局下找出不带修饰键时打出指定字符的虚拟键码。
+    static func virtualKey(producing character: String) -> CGKeyCode? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        return data.withUnsafeBytes { buf -> CGKeyCode? in
+            guard let layout = buf.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return nil }
+            for code in 0..<UInt16(128) {
+                var deadKeys: UInt32 = 0
+                var length = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                let err = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), 0, UInt32(LMGetKbdType()),
+                                         OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeys,
+                                         chars.count, &length, &chars)
+                if err == noErr, length > 0,
+                   String(utf16CodeUnits: chars, count: length) == character {
+                    return CGKeyCode(code)
+                }
+            }
+            return nil
         }
     }
 

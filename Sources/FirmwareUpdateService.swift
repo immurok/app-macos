@@ -225,6 +225,69 @@ final class FirmwareUpdateService: ObservableObject {
         NotificationCenter.default.post(name: .firmwareUpdateFinished, object: m.latest.version)
     }
 
+    // MARK: - 手动上传本地固件包
+
+    /// 推送用户选的本地 .imfw。包里不带版本号，所以不做版本核对：
+    /// 推完等设备断开再连回，显示它重连后上报的版本。验签/防回滚仍由设备把关。
+    func uploadLocalPackage(at url: URL) {
+        guard updateTask == nil else { return }
+        switch state {
+        case .checking, .downloading, .updating, .waitingReconnect: return
+        default: break
+        }
+        updateTask = Task {
+            defer { updateTask = nil }
+            guard preflight() else { return }
+            let label = url.lastPathComponent
+            let pkg: IMFWPackage
+            do {
+                pkg = try IMFWPackage(data: try Data(contentsOf: url))
+            } catch {
+                state = .failed(message: "fwupdate.error.verify".localized)
+                return
+            }
+            do {
+                var retries = 0
+                try await pushWithRetry(pkg, label: label, baseFraction: 0,
+                                        hopWeight: 1.0, retries: &retries)
+            } catch let e as OTAEngineError {
+                state = .failed(message: Self.mapEngineError(e).msgKey.localized)
+                return
+            } catch {
+                state = .failed(message: "fwupdate.error.generic".localized)
+                return
+            }
+
+            state = .waitingReconnect
+            guard await waitForReboot(timeout: Self.reconnectTimeout) else {
+                state = .failed(message: "fwupdate.error.reconnect".localized)
+                return
+            }
+            let raw = viewModel?.firmwareVersion ?? label
+            updateAvailable = false
+            state = .success(version: Self.normalizeSemver(raw))
+            NotificationCenter.default.post(name: .firmwareUpdateFinished,
+                                            object: Self.normalizeSemver(raw))
+        }
+    }
+
+    /// 等设备重启：先等断开（最多 15s），再等连回，最后留 3s 让版本号刷新。
+    private func waitForReboot(timeout: TimeInterval) async -> Bool {
+        let dropDeadline = Date().addingTimeInterval(15)
+        while Date() < dropDeadline, viewModel?.isDeviceConnected == true {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if viewModel?.isDeviceConnected == true {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return false
+    }
+
     /// 断连/超时类错误自动重试一次（从 ERASE 重来，spec §2）；验签类错误不重试。
     private func pushWithRetry(_ pkg: IMFWPackage, label: String,
                                baseFraction: Double, hopWeight: Double,
