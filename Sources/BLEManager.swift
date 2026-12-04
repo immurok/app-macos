@@ -355,6 +355,14 @@ class BLEManager: NSObject {
             nc.addObserver(self, selector: #selector(self.onScreenDidWake),
                            name: NSWorkspace.screensDidWakeNotification, object: nil)
 
+            // 读到新的固件版本（写入 lastFirmwareVersionKey）后立刻重新评估防睡眠断言。
+            // 该通知在改写默认值的线程上发出，可能不是主线程，所以投递到主队列。
+            NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification,
+                                                   object: nil, queue: .main) { [weak self] _ in
+                self?.updateKeepAwakeActivity()
+            }
+            self.updateKeepAwakeActivity()
+
         }
     }
 
@@ -363,19 +371,35 @@ class BLEManager: NSObject {
         Task { @MainActor in LogManager.shared.log("Screen sleep") }
         displaySleeping = true
         stopReconnectTimer()
-        // 旧固件（< 1.9.2）每 30 分钟的电量通知会把睡眠中的 Mac 唤醒并点亮屏幕，
-        // 只能让系统不进空闲睡眠来回避；新固件不再通知，放系统正常睡眠。
-        // 主机睡眠时 BLE 链路并不断开，指纹触摸仍能唤醒。
-        // firmwareVersion 断链时会清空，所以用落盘的最近一次版本来判断。
+        updateKeepAwakeActivity()
         let firmware = UserDefaults.standard.string(forKey: Self.lastFirmwareVersionKey)
-        let hold = SleepAssertionPolicy.shouldHold(firmware: firmware)
+        let held = sleepActivity != nil
         Task { @MainActor in
-            LogManager.shared.log("Sleep assertion: \(hold ? "held" : "not needed") (fw=\(firmware ?? "none"))")
+            LogManager.shared.log("Sleep assertion: \(held ? "held" : "not needed") (fw=\(firmware ?? "none"))")
         }
-        if hold, sleepActivity == nil {
+    }
+
+    /// 旧固件（< 1.9.2）每 30 分钟的电量通知会把睡眠中的 Mac 唤醒并点亮屏幕，
+    /// 只能让系统不进空闲睡眠来回避；新固件不再通知，放系统正常睡眠（SleepAssertionPolicy）。
+    /// firmwareVersion 断链时会清空，所以用落盘的最近一次版本来判断。
+    ///
+    /// 需要时**一直**持有，而不是等 screensDidSleep 再拿：实测 macOS 27 上 powerd 在关屏的
+    /// 同一刻释放「显示器亮着时不睡」断言，若用户空闲早已超过系统睡眠时间，4ms 后就发起系统
+    /// 睡眠，而 App 要约 90ms 后才收到 screensDidSleep，断言来得太晚，Mac 照样睡了。显示器亮着时
+    /// powerd 本来就阻止空闲睡眠，所以一直持有不改变亮屏时的行为。合盖睡眠不受该断言影响。
+    /// 启动时、熄屏时、以及默认值变化（读到新固件版本）时重新评估。只在主线程调用。
+    private func updateKeepAwakeActivity() {
+        let firmware = UserDefaults.standard.string(forKey: Self.lastFirmwareVersionKey)
+        let want = SleepAssertionPolicy.shouldHold(firmware: firmware)
+        if want, sleepActivity == nil {
             sleepActivity = ProcessInfo.processInfo.beginActivity(
                 options: .idleSystemSleepDisabled,
                 reason: "Old firmware wakes the Mac every 30 min during sleep")
+            NSLog("BLEManager: holding idle-sleep assertion (fw=%@)", firmware ?? "none")
+        } else if !want, let activity = sleepActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            sleepActivity = nil
+            NSLog("BLEManager: firmware %@ doesn't need the idle-sleep assertion, released", firmware ?? "none")
         }
     }
 
@@ -384,10 +408,6 @@ class BLEManager: NSObject {
               deviceState.isConnected ? 1 : 0, isDeviceVerified ? 1 : 0)
         Task { @MainActor in LogManager.shared.log("Screen wake") }
         displaySleeping = false
-        if let activity = sleepActivity {
-            ProcessInfo.processInfo.endActivity(activity)
-            sleepActivity = nil
-        }
         if let reason = spuriousReconnectWakeReason() {
             // 只把显示器重新关掉；其余唤醒处理照常进行（App 侧 GATT 重连等）。
             // 显示器关闭后 onScreenDidSleep 会再次触发，状态自然回到睡眠。
