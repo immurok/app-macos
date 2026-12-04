@@ -7,6 +7,7 @@
 import AppKit
 import CoreBluetooth
 import Foundation
+import FirmwareUpdateKit
 
 // MARK: - BLE UUIDs
 
@@ -296,6 +297,8 @@ class BLEManager: NSObject {
     private var rssiCompletions: [(Int?) -> Void] = []  // 等 didReadRSSI 的回调（BLE 队列）
     private var reconnectTimer: DispatchSourceTimer?
     private var sleepActivity: NSObjectProtocol?
+    /// 最近一次从设备读到的固件版本，断链后仍保留，供熄屏时决定要不要挡睡眠。
+    private static let lastFirmwareVersionKey = "immurok.lastFirmwareVersion"
     private var displaySleeping = false
     private var connectingStartTime: Date?  // Tracks when .connecting state began
     private static let connectingTimeout: TimeInterval = 10  // Max time in .connecting before reset
@@ -351,13 +354,19 @@ class BLEManager: NSObject {
         Task { @MainActor in LogManager.shared.log("Screen sleep") }
         displaySleeping = true
         stopReconnectTimer()
-        // Prevent system from entering deep power saving that kills BLE connection.
-        // Without this, macOS drops BLE after ~1 min of sleep, device re-advertises,
-        // macOS reconnects HID keyboard → screen wakes → sleep → disconnect → repeat.
-        if sleepActivity == nil {
+        // 旧固件（< 1.9.2）每 30 分钟的电量通知会把睡眠中的 Mac 唤醒并点亮屏幕，
+        // 只能让系统不进空闲睡眠来回避；新固件不再通知，放系统正常睡眠。
+        // 主机睡眠时 BLE 链路并不断开，指纹触摸仍能唤醒。
+        // firmwareVersion 断链时会清空，所以用落盘的最近一次版本来判断。
+        let firmware = UserDefaults.standard.string(forKey: Self.lastFirmwareVersionKey)
+        let hold = SleepAssertionPolicy.shouldHold(firmware: firmware)
+        Task { @MainActor in
+            LogManager.shared.log("Sleep assertion: \(hold ? "held" : "not needed") (fw=\(firmware ?? "none"))")
+        }
+        if hold, sleepActivity == nil {
             sleepActivity = ProcessInfo.processInfo.beginActivity(
                 options: .idleSystemSleepDisabled,
-                reason: "Keep BLE connection alive during screen sleep")
+                reason: "Old firmware wakes the Mac every 30 min during sleep")
         }
     }
 
@@ -1060,6 +1069,7 @@ class BLEManager: NSObject {
             NSLog("BLEManager: Status: bitmap=0x%02x, paired=%d, battery=%@, fw=%@", bitmap, isPaired ? 1 : 0, batteryLevel.map { "\($0)%" } ?? "n/a", firmwareVersion ?? "n/a")
             if let version = firmwareVersion {
                 self?.firmwareVersion = version
+                UserDefaults.standard.set(version, forKey: Self.lastFirmwareVersionKey)
                 DispatchQueue.main.async {
                     self?.onFirmwareVersionRead?(version)
                 }

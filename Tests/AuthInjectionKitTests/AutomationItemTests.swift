@@ -31,7 +31,7 @@ final class AutomationItemTests: XCTestCase {
     }
     func testBuiltinDefaultsShape() {
         let items = AutomationItem.builtinDefaults()
-        XCTAssertEqual(Set(items.map { $0.builtinKey }), ["appstore", "passwords", "touchid", "1password", "bitwarden"])
+        XCTAssertEqual(Set(items.map { $0.builtinKey }), ["appstore", "passwords", "touchid", "softwareupdate", "1password", "bitwarden"])
         // Touch ID auto-fill 紧跟 Passwords，复用登录密码。
         let keys = items.map { $0.builtinKey! }
         XCTAssertEqual(keys.firstIndex(of: "touchid"), keys.firstIndex(of: "passwords")! + 1)
@@ -43,7 +43,7 @@ final class AutomationItemTests: XCTestCase {
         // 老存盘（无 touchid）刷新后，新条目插在 Passwords 之后而不是末尾。
         let old = items.filter { !$0.isTouchIDAutoFill }
         let refreshedKeys = AutomationItem.refreshingBuiltinIdentity(old).map { $0.builtinKey! }
-        XCTAssertEqual(refreshedKeys, ["appstore", "passwords", "touchid", "1password", "bitwarden"])
+        XCTAssertEqual(refreshedKeys, ["appstore", "passwords", "touchid", "softwareupdate", "1password", "bitwarden"])
         let pw = items.first { $0.builtinKey == "passwords" }!
         XCTAssertTrue(pw.bundleIDs.contains("com.apple.Passwords"))
         XCTAssertTrue(pw.bundleIDs.contains("com.apple.AuthKitUI.AKAuthorizationRemoteViewService"))
@@ -102,6 +102,26 @@ final class AutomationItemTests: XCTestCase {
         XCTAssertTrue(item.isValid)
         var bad = item; bad.bundleIDs = ["bad\" injection"]
         XCTAssertFalse(bad.isValid)
+    }
+
+    func testSoftwareUpdateBuiltin() {
+        // 软件更新安装授权 sheet：密码框属主是设置扩展进程（不是 System Settings），注入登录密码。
+        let items = AutomationItem.builtinDefaults()
+        let su = items.first { $0.builtinKey == AutomationItem.softwareUpdateBuiltinKey }!
+        XCTAssertEqual(su.bundleIDs, ["com.apple.Software-Update-Settings.extension"])
+        XCTAssertFalse(su.matches(bundleID: "com.apple.systempreferences"))
+        XCTAssertEqual(su.signing, .applePlatform)
+        XCTAssertEqual(su.submitStrategy, .generic)
+        XCTAssertEqual(su.secretService, "com.immurok.password")
+        XCTAssertTrue(su.usesLoginPassword)
+        XCTAssertFalse(su.isTouchIDAutoFill)
+        XCTAssertFalse(su.enabled)
+        XCTAssertTrue(su.isValid)
+        // 老存盘（无该条目）刷新后紧跟 Touch ID auto-fill 插入，默认关闭。
+        let refreshed = AutomationItem.refreshingBuiltinIdentity(items.filter { $0.builtinKey != AutomationItem.softwareUpdateBuiltinKey })
+        let keys = refreshed.map { $0.builtinKey! }
+        XCTAssertEqual(keys.firstIndex(of: "softwareupdate"), keys.firstIndex(of: "touchid")! + 1)
+        XCTAssertEqual(refreshed.first { $0.builtinKey == "softwareupdate" }?.enabled, false)
     }
 
     func testRefreshDropsRetiredBuiltinItems() {

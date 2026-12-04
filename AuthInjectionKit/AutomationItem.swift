@@ -38,7 +38,7 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
     public var secretService: String {
         switch builtinKey {
         case "appstore":   return "com.immurok.appleid-password"
-        case "passwords", Self.touchIDBuiltinKey:  return "com.immurok.password"
+        case "passwords", Self.touchIDBuiltinKey, Self.softwareUpdateBuiltinKey:  return "com.immurok.password"
         case "1password":  return "com.immurok.onepassword-password"
         case "bitwarden":  return "com.immurok.bitwarden-password"
         default:           return "com.immurok.automation.\(id.uuidString)"
@@ -47,7 +47,9 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
 
     /// 该条目注入的是 Mac 登录密码（与屏幕解锁共用同一 Keychain 条目）。
     /// 这类条目的密码设置/修改必须走带校验的登录密码入口，不能在 Automation 里随手存。
-    public var usesLoginPassword: Bool { builtinKey == "passwords" || isTouchIDAutoFill }
+    public var usesLoginPassword: Bool {
+        builtinKey == "passwords" || isTouchIDAutoFill || builtinKey == Self.softwareUpdateBuiltinKey
+    }
 
     /// LocalAuthentication 的系统认证框（coreautha）：Touch ID 页 +「使用密码…」后的密码页。
     /// 它直接向钥匙包校验密码，不经过 PAM，所以"提交空密码 + authorization 预授权"对它无效，
@@ -60,6 +62,15 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
     /// 「Touch ID auto-fill」内置条目。复用登录密码且**不提供**任何密码设置/修改入口
     ///（修改在「功能 > 屏幕解锁」）。
     public var isTouchIDAutoFill: Bool { builtinKey == Self.touchIDBuiltinKey }
+
+    /// 「系统设置 > 通用 > 软件更新」安装更新时的「Enter your password to install the software
+    /// update」sheet。sheet 本身挂在 System Settings 窗口上（AX 上归 com.apple.systempreferences），
+    /// 但密码框的属主是软件更新的设置扩展进程（ExtensionKit appex）——白名单按属主匹配，
+    /// 所以登记的是扩展的 bundle id，而不是 System Settings。
+    /// 这个框要的是真实登录密码（Apple 芯片上装系统更新需要卷宗所有者凭据），不经过 PAM
+    /// `authorization`，「空回车 + 预授权」对它无效。
+    public static let softwareUpdateExtensionBundleID = "com.apple.Software-Update-Settings.extension"
+    public static let softwareUpdateBuiltinKey = "softwareupdate"
 
     public func matches(bundleID: String) -> Bool { bundleIDs.contains(bundleID) }
 
@@ -128,6 +139,11 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
             // 系统 Touch ID 认证框（coreautha）：按「使用密码…」→ 注入登录密码 → 提交。
             AutomationItem(id: UUID(), name: "Touch ID auto-fill", enabled: false, builtinKey: touchIDBuiltinKey,
                 targetKind: .app, bundleIDs: [localAuthUIAgentBundleID],
+                signing: .applePlatform, extensionOrigin: nil, urlFragment: nil,
+                fieldAXIdentifier: nil, submitStrategy: .generic),
+            // 软件更新安装授权 sheet：密码框属主是设置扩展进程，注入登录密码后按 OK。
+            AutomationItem(id: UUID(), name: "Software Update", enabled: false, builtinKey: softwareUpdateBuiltinKey,
+                targetKind: .app, bundleIDs: [softwareUpdateExtensionBundleID],
                 signing: .applePlatform, extensionOrigin: nil, urlFragment: nil,
                 fieldAXIdentifier: nil, submitStrategy: .generic),
             AutomationItem(id: UUID(), name: "1Password", enabled: false, builtinKey: "1password",
