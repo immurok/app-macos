@@ -66,7 +66,17 @@ final class AuthRequestOverlay {
         resizePanelForCurrentState()
         positionPanelAtTopCenter()
         panel?.orderFrontRegardless()
-        playPromptSound()
+        // The user just clicked a button in a system dialog — they are
+        // looking at the screen, a beep would only be noise.
+        if kind != .systemDialog { playPromptSound() }
+    }
+
+    /// Take the panel down immediately, without a terminal-state flash.
+    /// Used when the user closes a system-dialog prompt to type a password.
+    func hideNow() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        hide()
     }
 
     /// Audible cue for the approval prompt. The panel deliberately never
@@ -128,6 +138,13 @@ final class AuthRequestOverlay {
 
     private func hide() {
         panel?.orderOut(nil)
+        // A system authorization dialog owns the keyboard focus (password
+        // field). Re-activating whatever app was frontmost underneath it
+        // could pull focus away from that field, so leave focus alone.
+        if state.kind == .systemDialog {
+            prevFrontApp = nil
+            return
+        }
         // Re-activate whoever was frontmost before we showed the panel — the
         // user's terminal in the AI-agent case. Explicit activate is more
         // reliable than NSApp.deactivate(), which leaves AppKit to pick a
@@ -230,6 +247,7 @@ final class AuthRequestState: ObservableObject {
 enum AuthRequestKind {
     case commandRun     // generic agent command (sudo, git, npm, ...)
     case secretAccess   // imk get / read of API key / OTP / SSH key
+    case systemDialog   // macOS authorization dialog; closing = use password
 }
 
 private struct AuthRequestView: View {
@@ -280,7 +298,13 @@ private struct AuthRequestView: View {
 
             // Top-right close button (= reject)
             if canReject {
-                CloseButton(action: onReject)
+                CloseButton(
+                    action: onReject,
+                    tooltip: state.kind == .systemDialog
+                        ? "auth.overlay.close.tooltip.dialog".localized
+                        : "auth.overlay.reject.tooltip".localized,
+                    destructive: state.kind != .systemDialog
+                )
                     .padding(.top, 8)
                     .padding(.trailing, 8)
             }
@@ -407,9 +431,17 @@ private struct AuthRequestView: View {
     private var subheadlineText: String? {
         switch state.status {
         case .waiting, .retrying:
-            return state.kind == .secretAccess
-                ? "auth.overlay.subtitle.touch.secret".localized
-                : "auth.overlay.subtitle.touch".localized
+            switch state.kind {
+            case .secretAccess: return "auth.overlay.subtitle.touch.secret".localized
+            case .systemDialog: return "auth.overlay.subtitle.touch.dialog".localized
+            case .commandRun:   return "auth.overlay.subtitle.touch".localized
+            }
+        // Fingerprint failed or timed out on a system dialog: tell the user
+        // what to do next instead of leaving a bare "denied".
+        case .denied, .timedOut:
+            return state.kind == .systemDialog
+                ? "auth.overlay.subtitle.fallback.dialog".localized
+                : nil
         default: return nil
         }
     }
@@ -417,6 +449,7 @@ private struct AuthRequestView: View {
     private func serviceDisplayName(_ raw: String) -> String {
         switch raw {
         case "sudo":              return "sudo"
+        case "authorization":     return "auth.overlay.svc.authgui".localized
         case "screen-unlock":     return "auth.overlay.svc.unlock".localized
         case "auth-gui":          return "auth.overlay.svc.authgui".localized
         case "ssh-agent":         return "SSH Agent"
@@ -567,6 +600,10 @@ private struct CountdownBar: View {
 
 private struct CloseButton: View {
     let action: () -> Void
+    let tooltip: String
+    /// Red hover = "this kills the command". A system-dialog prompt only
+    /// falls back to the password, so it gets a neutral hover.
+    let destructive: Bool
     @State private var hovering = false
 
     var body: some View {
@@ -574,7 +611,7 @@ private struct CloseButton: View {
             ZStack {
                 Circle()
                     .fill(hovering
-                          ? Color.red.opacity(0.85)
+                          ? (destructive ? Color.red.opacity(0.85) : Color.secondary.opacity(0.75))
                           : Color.primary.opacity(0.10))
                 Image(systemName: "xmark")
                     .font(.system(size: 8, weight: .heavy))
@@ -584,7 +621,7 @@ private struct CloseButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("auth.overlay.reject.tooltip".localized)
+        .help(tooltip)
     }
 }
 

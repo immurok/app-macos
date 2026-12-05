@@ -18,6 +18,10 @@ enum UserAuthIntent {
     /// The terminal client went away mid-wait (Ctrl+C). Not a rejection —
     /// there is nobody left to answer, so we just drop the device gate.
     case cancel
+    /// GUI auth dialog only: the user closed the prompt to type a password
+    /// instead. Drops the device gate and answers DENY so the stack falls
+    /// through to the password check. Never REJECT (that kills the host).
+    case usePassword
 }
 
 class PAMSocketServer {
@@ -412,10 +416,12 @@ class PAMSocketServer {
         // extra HUD would just be noise.
         let caller = AuthCallerClassifier.classify(socketFD: clientSocket)
         let showOverlay: Bool
+        let isAgent: Bool
         let agentCommand: String?
         switch caller {
         case .agent(let cmd):
             showOverlay = true
+            isAgent = true
             agentCommand = cmd
             NSLog("PAMSocketServer: Auth originated from AI agent — showing overlay (cmd=%@)",
                   cmd ?? "<unknown>")
@@ -423,14 +429,23 @@ class PAMSocketServer {
                 LogManager.shared.log("PAM AUTH \(service): overlay shown (caller=agent, marker=\(cmd != nil ? "yes" : "no"))")
             }
         case .manual:
-            showOverlay = false
+            isAgent = false
             agentCommand = nil
-            NSLog("PAMSocketServer: Auth originated from manual user action — overlay suppressed")
+            // A system authorization dialog gives no hint that it is waiting
+            // on the fingerprint sensor: the user clicks the confirm button
+            // and nothing visibly happens for up to 30 s. Show a prompt for
+            // it. A terminal sudo already prints its own "verify your
+            // fingerprint" spinner, so that one stays quiet.
+            showOverlay = (service == "authorization")
+            NSLog("PAMSocketServer: Auth originated from manual user action — overlay %@",
+                  showOverlay ? "shown (system dialog)" : "suppressed")
             // NSLog from this app reaches neither immurok.log nor the unified
             // log, so without this line "LED blinks but no window" is
             // undiagnosable after the fact.
             Task { @MainActor in
-                LogManager.shared.log("PAM AUTH \(service): overlay suppressed (caller=manual — no imk marker / unknown agent binary in parent chain)")
+                LogManager.shared.log(showOverlay
+                    ? "PAM AUTH \(service): overlay shown (caller=manual, system dialog prompt)"
+                    : "PAM AUTH \(service): overlay suppressed (caller=manual — no imk marker / unknown agent binary in parent chain)")
             }
         }
 
@@ -447,10 +462,19 @@ class PAMSocketServer {
                     user: user,
                     service: service,
                     command: agentCommand,
+                    kind: isAgent ? .commandRun : .systemDialog,
                     timeout: 30.0,
                     onReject: { [weak self] in
-                        NSLog("PAMSocketServer: Auth REJECTED by user — will kill sudo")
-                        intent.value = .reject
+                        if isAgent {
+                            NSLog("PAMSocketServer: Auth REJECTED by user — will kill sudo")
+                            intent.value = .reject
+                        } else {
+                            // Closing the prompt on a system dialog means
+                            // "I'll type my password", not "abort".
+                            NSLog("PAMSocketServer: Prompt closed by user — falling back to password")
+                            intent.value = .usePassword
+                            AuthRequestOverlay.shared.hideNow()
+                        }
                         self?.bleManager.cancelUnlock()
                     }
                 )
@@ -539,10 +563,20 @@ class PAMSocketServer {
             // caller, and the user asked to fall back to a password, not to
             // abort the command.
             response = "DENY"
-        } else if intent.value == .reject || isTimeout {
-            // User clicked Reject OR didn't act in time — both kill sudo.
-            // Treating timeout as reject matches user expectation: "I walked
-            // away, I don't want this agent's command to run".
+        } else if intent.value == .usePassword {
+            // System dialog prompt closed — check the typed password instead.
+            response = "DENY"
+        } else if intent.value == .reject || (isTimeout && isAgent) {
+            // User clicked Reject OR didn't act in time on an agent request —
+            // both kill sudo. Treating timeout as reject matches user
+            // expectation: "I walked away, I don't want this agent's command
+            // to run".
+            //
+            // Only for agent callers. REJECT makes the PAM module SIGTERM its
+            // host process; for a manual request that host may be the system
+            // authorization process behind a GUI dialog, and killing it would
+            // abort the dialog instead of falling back to the typed password.
+            // Manual timeouts take the DENY branch below.
             response = "REJECT"
         } else {
             // Fingerprint mismatch exhausted retries / device error / other
@@ -556,9 +590,14 @@ class PAMSocketServer {
                 switch response {
                 case let r where r.hasPrefix("OK"): status = .approved
                 case "TIMEOUT":         status = .timedOut
-                default:                status = .denied
+                // Manual timeouts answer DENY (password fallback) but the
+                // prompt should still say what happened.
+                default:                status = isTimeout ? .timedOut : .denied
                 }
-                AuthRequestOverlay.shared.dismiss(status: status)
+                // usePassword already hid the panel; don't flash "denied".
+                if intent.value != .usePassword {
+                    AuthRequestOverlay.shared.dismiss(status: status)
+                }
             }
         }
 
