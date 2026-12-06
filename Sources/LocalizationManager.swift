@@ -226,8 +226,13 @@ class LocalizationManager: ObservableObject {
         "automation.field.signing": "签名",
         "automation.field.extension": "插件",
         "automation.field.pwid": "密码框",
-        "automation.pick.unsupported.title": "该浏览器扩展暂不支持",
-        "automation.pick.unsupported.message": "浏览器扩展目前只支持 Chrome、Brave、Edge、Arc。Safari 和 Firefox 的扩展地址每次安装都是随机的，无法稳定识别。请改用上述浏览器，或使用该密码管理器的桌面 App。",
+        "automation.pick.hint.ok": "密码框，点击选定",
+        "automation.pick.reject.notPassword": "这里不是密码输入框，不能设为目标",
+        "automation.pick.reject.webPage": "网页里的登录框不支持，只能选 App 或浏览器扩展的解锁框",
+        "automation.pick.reject.browser": "这个浏览器暂不支持，请用 Chrome、Brave、Edge、Arc 或桌面 App",
+        "automation.pick.reject.placement": "这个位置的密码框暂不支持",
+        "automation.selectApp.browser.title": "浏览器不能直接设为目标",
+        "automation.selectApp.browser.message": "请先打开扩展的解锁界面，再用「拾取目标」点它的密码框。目前支持 Chrome、Brave、Edge、Arc。",
 
         // Firmware update
         "update.title": "软件更新",
@@ -898,8 +903,13 @@ class LocalizationManager: ObservableObject {
         "automation.field.signing": "簽名",
         "automation.field.extension": "外掛",
         "automation.field.pwid": "密碼框",
-        "automation.pick.unsupported.title": "該瀏覽器擴充功能暫不支援",
-        "automation.pick.unsupported.message": "瀏覽器擴充功能目前只支援 Chrome、Brave、Edge、Arc。Safari 和 Firefox 的擴充功能位址每次安裝都是隨機的，無法穩定辨識。請改用上述瀏覽器，或使用該密碼管理器的桌面 App。",
+        "automation.pick.hint.ok": "密碼框，點一下選定",
+        "automation.pick.reject.notPassword": "這裡不是密碼輸入框，不能設為目標",
+        "automation.pick.reject.webPage": "網頁裡的登入框不支援，只能選 App 或瀏覽器擴充功能的解鎖框",
+        "automation.pick.reject.browser": "這個瀏覽器暫不支援，請用 Chrome、Brave、Edge、Arc 或桌面 App",
+        "automation.pick.reject.placement": "這個位置的密碼框暫不支援",
+        "automation.selectApp.browser.title": "瀏覽器不能直接設為目標",
+        "automation.selectApp.browser.message": "請先打開擴充功能的解鎖畫面，再用「拾取目標」點它的密碼框。目前支援 Chrome、Brave、Edge、Arc。",
 
         // Firmware update
         "update.title": "軟體更新",
@@ -1572,8 +1582,13 @@ class LocalizationManager: ObservableObject {
         "automation.field.signing": "Signature",
         "automation.field.extension": "Extension",
         "automation.field.pwid": "Password field",
-        "automation.pick.unsupported.title": "This browser extension is not supported",
-        "automation.pick.unsupported.message": "Browser extensions are currently supported only on Chrome, Brave, Edge, and Arc. Safari and Firefox extension addresses are randomized per install and cannot be identified reliably. Please use one of those browsers, or the password manager's desktop app.",
+        "automation.pick.hint.ok": "Password field, click to select",
+        "automation.pick.reject.notPassword": "Not a password field. It can't be used as a target",
+        "automation.pick.reject.webPage": "Login fields on web pages aren't supported. Pick the unlock field of an app or a browser extension",
+        "automation.pick.reject.browser": "This browser isn't supported. Use Chrome, Brave, Edge, Arc, or the desktop app",
+        "automation.pick.reject.placement": "Password fields in this location aren't supported",
+        "automation.selectApp.browser.title": "A browser can't be set as the target directly",
+        "automation.selectApp.browser.message": "Open the extension's unlock screen first, then use Pick target and click its password field. Chrome, Brave, Edge, and Arc are supported.",
 
         // Firmware update
         "update.title": "Software Update",

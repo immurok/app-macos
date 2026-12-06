@@ -108,7 +108,15 @@ class SetupManager: ObservableObject {
     @Published private(set) var pamKeyStatus: PamKeyStatus = .notInstalled
 
     /// 读 /etc/immurok/pam/<uid>.keyid 与钥匙串里 pam_key 的 key_id 比较。不需要 root。
+    /// PAM 模块只认 <uid>.key：.key 不在就是兼容模式，哪怕 .keyid 这份旁注还留着。
+    /// .key 是 root 0600 读不了，但目录可列，能确认它在不在；不在就按未启用报，
+    /// 否则界面会在实际已退回兼容模式时仍显示「已启用」。
     func refreshPamKeyStatus() {
+        var st = stat()
+        guard lstat("/etc/immurok/pam/\(getuid()).key", &st) == 0 else {
+            pamKeyStatus = .notInstalled
+            return
+        }
         let path = "/etc/immurok/pam/\(getuid()).keyid"
         guard let installed = try? String(contentsOfFile: path, encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines), !installed.isEmpty else {

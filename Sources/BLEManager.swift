@@ -1780,7 +1780,7 @@ class BLEManager: NSObject {
             data[2 + i] = byte
         }
 
-        let hexStr = data.map { String(format: "%02x", $0) }.joined(separator: " ")
+        let hexStr = BLELogRedaction.tx(command: command.rawValue, packet: data)
         Task { @MainActor in LogManager.shared.log("TX cmd=0x\(String(format: "%02x", command.rawValue)) [\(hexStr)]") }
 
         commandGeneration &+= 1
@@ -2353,7 +2353,8 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
-        let rxHex = data.map { String(format: "%02x", $0) }.joined(separator: " ")
+        let rxHex = BLELogRedaction.rx(data, inFlight: responseCallback != nil ? currentCommand?.rawValue : nil,
+                                       gateDataPending: pendingGateDataCompletion != nil)
         NSLog("BLEManager: didUpdateValueFor - data[%d]: %@, hasCallback=%d",
               data.count, rxHex, responseCallback != nil ? 1 : 0)
         Task { @MainActor in LogManager.shared.log("RX [\(rxHex)] (\(data.count)B)") }

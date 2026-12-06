@@ -15,7 +15,7 @@ struct AuthContextDetector {
     /// 承载任意网页内容的浏览器进程。它们的 AXSecureTextField 可能来自网页（属主 pid 同样是
     /// 浏览器），app 类条目命中这些进程时必须加结构硬化：只认"原生 AXSheet 且上行不穿过
     /// AXWebArea"的密码框（如 Safari 内 Passwords 解锁 sheet），网页登录框一律拒绝。
-    private static let webBrowserBundles: Set<String> = [
+    static let webBrowserBundles: Set<String> = [
         "com.apple.Safari", "com.apple.SafariTechnologyPreview",
         "com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac",
         "company.thebrowser.Browser", "org.mozilla.firefox",

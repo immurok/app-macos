@@ -27,6 +27,10 @@ final class AutomationTester: ObservableObject {
     }
 
     @Published private(set) var itemID: UUID?
+    /// 本次设置窗口里刚输过密码的条目（按 Keychain service 记）。测试会把存着的密码
+    /// 不经指纹注入出去，所以只对「刚亲手输过这份密码的人」开放：设完密码才出现测试按钮，
+    /// 设置窗口一关就全部收回，想再测只能重设密码。只在内存里，不落盘。
+    @Published private(set) var testableServices: Set<String> = []
     @Published private(set) var phase: Phase?
 
     static let waitSeconds = 15
@@ -36,6 +40,17 @@ final class AutomationTester: ObservableObject {
     private init() {}
 
     func phase(for item: AutomationItem) -> Phase? { itemID == item.id ? phase : nil }
+
+    func canTest(_ item: AutomationItem) -> Bool { testableServices.contains(item.secretService) }
+
+    /// 密码刚被设置（用户当场输入）后调用，放开对应条目的测试按钮。
+    func allowTesting(service: String) { testableServices.insert(service) }
+
+    /// 设置窗口关闭时调用：收回所有测试许可，并中止进行中的测试。
+    func revokeAll() {
+        testableServices.removeAll()
+        cancel()
+    }
 
     func isRunning(_ item: AutomationItem) -> Bool {
         switch phase(for: item) {
@@ -53,6 +68,10 @@ final class AutomationTester: ObservableObject {
 
     func start(_ item: AutomationItem) {
         cancel()
+        guard canTest(item) else {
+            LogManager.shared.log("[automation-test] refused item=\(item.name): password not set in this window session")
+            return
+        }
         itemID = item.id
         LogManager.shared.log("[automation-test] start item=\(item.name)")
 

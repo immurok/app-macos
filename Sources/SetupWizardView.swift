@@ -22,7 +22,7 @@ struct SetupWizardView: View {
     static let completedKey = "immurok.setup.completed"
 
     enum WizardStep: Equatable {
-        case welcome, pam, connect, pair, password, fingerprint, accessibility, finish
+        case welcome, pam, connect, pair, password, fingerprint, accessibility, strongAuth, finish
 
         var titleKey: String {
             switch self {
@@ -33,6 +33,7 @@ struct SetupWizardView: View {
             case .password:      return "wizard.step.password"
             case .fingerprint:   return "wizard.step.fingerprint"
             case .accessibility: return "wizard.step.accessibility"
+            case .strongAuth:    return "permission.pam.strong.title"
             case .finish:        return "wizard.step.finish"
             }
         }
@@ -46,6 +47,7 @@ struct SetupWizardView: View {
             case .password:      return "key"
             case .fingerprint:   return "touchid"
             case .accessibility: return "hand.raised"
+            case .strongAuth:    return "checkmark.shield"
             case .finish:        return "checkmark.seal"
             }
         }
@@ -56,7 +58,8 @@ struct SetupWizardView: View {
     /// （先走完连接/配对/指纹引导，修复入口由设置页横幅与菜单/通知兜底），模块缺失时不可跳过。
     private func isSkippable(_ step: WizardStep) -> Bool {
         switch step {
-        case .password, .fingerprint: return true
+        // 强认证要输一次管理员密码，允许跳过；没启用时设置页的橙色横幅一直在。
+        case .password, .fingerprint, .strongAuth: return true
         case .pam: return setupManager.isPAMModuleInstalled
         default: return false
         }
@@ -91,7 +94,7 @@ struct SetupWizardView: View {
         }
         .onReceive(pollTimer) { _ in
             // PAM/辅助功能没有变更推送，轮询刷新；其余状态由 @Published 驱动
-            if currentStep == .pam || currentStep == .accessibility {
+            if currentStep == .pam || currentStep == .accessibility || currentStep == .strongAuth {
                 setupManager.refreshStatus()
             }
             autoAdvanceIfSatisfied()
@@ -117,7 +120,12 @@ struct SetupWizardView: View {
         // pkg 安装的用户 PAM 必然已装；模块缺失（如手动拷贝 App）或 pam.d 缺行
         // （macOS 27 安装时 TCC 被拒 / 系统升级重置）才插入安装检查步
         if !setupManager.isPAMModuleInstalled || setupManager.needsPAMRepair { s.append(.pam) }
-        s.append(contentsOf: [.connect, .pair, .password, .fingerprint, .accessibility, .finish])
+        s.append(contentsOf: [.connect, .pair, .password, .fingerprint, .accessibility])
+        // PAM 强认证：不启用的话 sudo / 系统授权只凭 pam.sock 上的回复放行（兼容模式），
+        // 本用户任何进程都能伪造。引导里明着问一次，不再让兼容模式成为静默默认。
+        // 模块没装时这一步没意义（imk pam-key install 也跑不了），等模块装好后由横幅兜底。
+        if setupManager.isPAMModuleInstalled && setupManager.pamKeyStatus != .installed { s.append(.strongAuth) }
+        s.append(.finish)
         steps = s
     }
 
@@ -130,6 +138,7 @@ struct SetupWizardView: View {
         case .password:      return viewModel.isPasswordConfigured
         case .fingerprint:   return viewModel.fingerprintCount > 0
         case .accessibility: return setupManager.hasAccessibilityPermission
+        case .strongAuth:    return setupManager.pamKeyStatus == .installed
         }
     }
 
@@ -260,6 +269,7 @@ struct SetupWizardView: View {
         case .password:      passwordStep
         case .fingerprint:   fingerprintStep
         case .accessibility: accessibilityStep
+        case .strongAuth:    strongAuthStep
         case .finish:        finishStep
         }
     }
@@ -316,6 +326,36 @@ struct SetupWizardView: View {
                 .buttonStyle(.borderedProminent)
             } else {
                 statusLabel(ok: true, text: "wizard.pam.installed".localized)
+            }
+        }
+    }
+
+    private var strongAuthStep: some View {
+        let on = setupManager.pamKeyStatus == .installed
+        return VStack(spacing: 20) {
+            stepHeader(icon: on ? "checkmark.shield.fill" : "exclamationmark.shield",
+                       title: "permission.pam.strong.title".localized,
+                       iconColor: on ? .green : .orange)
+
+            if on {
+                statusLabel(ok: true, text: "permission.pam.strong.hint.on".localized)
+            } else {
+                infoCard((setupManager.pamKeyStatus == .mismatch
+                          ? "permission.pam.strong.hint.mismatch"
+                          : "permission.pam.strong.hint.off").localized)
+                Button((setupManager.pamKeyStatus == .mismatch
+                        ? "permission.pam.strong.reauth"
+                        : "permission.pam.strong.enable").localized) {
+                    setupManager.installPamKey { success, error in
+                        // error == nil 的失败是用户取消了管理员授权，静默。
+                        guard !success, let error else { return }
+                        let alert = NSAlert()
+                        alert.messageText = "alert.pamkey.failed.title".localized
+                        alert.informativeText = "alert.pamkey.failed.manual".localized + "\n\n\(error)"
+                        alert.runModal()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
     }

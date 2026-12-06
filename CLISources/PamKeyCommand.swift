@@ -175,7 +175,10 @@ private func pamKeyRemove(uid: uid_t) -> Int32 {
 /// 里根本没有），4=App 连不上/回复异常，没法比较。
 private func pamKeyStatus(uid: uid_t) -> Int32 {
     let idPath = PamKeyPaths.keyId(uid: uid)
-    guard let installed = try? String(contentsOfFile: idPath, encoding: .utf8)
+    // pam_immurok 只认 .key；.key 不在就是兼容模式，.keyid 留着也不算已安装。
+    var st = stat()
+    guard lstat(PamKeyPaths.key(uid: uid), &st) == 0,
+          let installed = try? String(contentsOfFile: idPath, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !installed.isEmpty else {
         print("not installed")
         return 2

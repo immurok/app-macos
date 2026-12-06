@@ -62,6 +62,7 @@ struct AutomationTabView: View {
         }
         guard let pw = viewModel.promptAutomationPassword(name: item.name) else { return }
         store.setPassword(pw, for: item)
+        AutomationTester.shared.allowTesting(service: item.secretService)
         refreshToken = UUID()
     }
 
@@ -157,10 +158,13 @@ private struct AutomationRow: View {
 
                     Spacer()
 
-                    // 测试按钮：悬停才出现（测试进行中常驻，方便取消）。用透明度而不是条件插入，行内不跳动。
-                    testButton
-                        .opacity(hovering || tester.isRunning(item) ? 1 : 0)
-                        .allowsHitTesting(hovering || tester.isRunning(item))
+                    // 测试按钮：只在本次窗口里刚设过这份密码时才有（见 AutomationTester.testableServices），
+                    // 关窗即收回。有的话悬停才出现（测试进行中常驻，方便取消），用透明度不让行内跳动。
+                    if tester.canTest(item) || tester.isRunning(item) {
+                        testButton
+                            .opacity(hovering || tester.isRunning(item) ? 1 : 0)
+                            .allowsHitTesting(hovering || tester.isRunning(item))
+                    }
                     if showsPasswordButton {
                         let label = hasPassword ? "automation.changePassword".localized : "automation.setPassword".localized
                         iconButton("key", label: label, action: onSetPassword)
@@ -188,6 +192,7 @@ private struct AutomationRow: View {
     }
 
     /// 模拟一次指纹触摸，只测这一个条目。不需要设备：没连接、没配对、没录指纹都能用。
+    /// 测试不过指纹，所以只在刚设完密码的这次窗口里提供。
     /// 条目要先启用（启用即保证已存密码）。
     @ViewBuilder private var testButton: some View {
         if tester.isRunning(item) {

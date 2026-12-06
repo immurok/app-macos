@@ -506,6 +506,8 @@ class AppViewModel: ObservableObject {
         guard let password = promptVerifiedLoginPassword() else { return }
         // Save password to Keychain (local only, not sent via BLE)
         ImmurokSecurity.shared.savePassword(password)
+        // 刚校验并输入过登录密码：放开用登录密码的 Automation 条目的测试按钮（关窗收回）。
+        AutomationTester.shared.allowTesting(service: "com.immurok.password")
         isPasswordConfigured = true
         hasLocalPairing = true
         // 密码换新后解除「连续解锁失败」暂停（见 AppDelegate.unlockScreen）。
@@ -523,6 +525,8 @@ class AppViewModel: ObservableObject {
         }
         guard let password = promptVerifiedLoginPassword() else { return false }
         ImmurokSecurity.shared.savePassword(password)
+        // 刚校验并输入过登录密码：放开用登录密码的 Automation 条目的测试按钮（关窗收回）。
+        AutomationTester.shared.allowTesting(service: "com.immurok.password")
         isPasswordConfigured = true
         hasLocalPairing = true
         UserDefaults.standard.removeObject(forKey: "immurok.autoUnlockSuspended")

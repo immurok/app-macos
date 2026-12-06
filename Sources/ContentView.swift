@@ -59,6 +59,8 @@ struct ContentView: View {
         .frame(minWidth: 560)
         .background(Color(NSColor.windowBackgroundColor))
         .id(localization.currentLanguage)  // Force view rebuild on language change
+        // 设置窗口一关，收回 Automation 测试许可（测试不过指纹，只给刚设完密码的这一次窗口）。
+        .background(WindowCloseObserver { AutomationTester.shared.revokeAll() })
         .onAppear {
             setupManager.refreshStatus()
             // 正在编辑 Automation 条目时打开/重建窗口，停在 Automation tab 直接显示编辑器，
@@ -138,5 +140,41 @@ struct TabButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// 宿主 NSWindow 关闭时回调。SwiftUI 的 Window 场景没有可靠的关窗回调
+/// （onDisappear 在 .id 重建时也会触发），直接盯宿主窗口的 willClose。
+struct WindowCloseObserver: NSViewRepresentable {
+    let onClose: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> NSView { ObserverView(onClose: onClose) }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class ObserverView: NSView {
+        private let onClose: @MainActor () -> Void
+        private var token: NSObjectProtocol?
+
+        init(onClose: @escaping @MainActor () -> Void) {
+            self.onClose = onClose
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let token { NotificationCenter.default.removeObserver(token) }
+            token = nil
+            guard let window else { return }
+            let onClose = self.onClose
+            token = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+                    Task { @MainActor in onClose() }
+            }
+        }
+
+        deinit {
+            if let token { NotificationCenter.default.removeObserver(token) }
+        }
     }
 }

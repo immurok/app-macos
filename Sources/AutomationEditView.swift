@@ -88,26 +88,11 @@ struct AutomationEditView: View {
 
     // MARK: - 拾取 / 选 App
 
-    /// 浏览器扩展只支持 Chromium 系（有稳定的 chrome-extension:// 固定 ID）。
-    /// Safari/Firefox 扩展 URL 是每安装随机 UUID，无稳定锚点，且 Safari popup 命中测试
-    /// 拿不到扩展内容，故拾取到这些浏览器时直接提示不支持。
-    private static let unsupportedBrowsers: Set<String> = [
-        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "org.mozilla.firefox",
-    ]
-
+    /// 拾取器自己做预检（`PickEligibility`）：不是可注入密码框的位置根本点不下去，
+    /// 不支持的浏览器、网页登录框都在悬停时标红说明，所以这里拿到的一定是可用目标。
     private func pickTarget() {
         TargetPicker().pick { picked in
             guard let p = picked else { return }
-            // 拦截不支持的浏览器扩展宿主。
-            let isUnsupportedBrowser = Self.unsupportedBrowsers.contains(p.bundleID)
-                || (p.targetKind == .browserExtension && BrowserExtensionDetector.browsers[p.bundleID] == nil)
-            if isUnsupportedBrowser {
-                DispatchQueue.main.async {
-                    viewModel.showAlert(title: "automation.pick.unsupported.title".localized,
-                                        message: "automation.pick.unsupported.message".localized)
-                }
-                return
-            }
             item.bundleIDs = [p.bundleID]
             item.signing = p.signing
             item.targetKind = p.targetKind
@@ -127,6 +112,14 @@ struct AutomationEditView: View {
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         guard panel.runModal() == .OK, let url = panel.url,
               let bundle = Bundle(url: url), let bundleID = bundle.bundleIdentifier else { return }
+        // 浏览器不能整体设为目标：运行时不扫浏览器进程的密码框（否则会注入任意网页），
+        // 只认扩展解锁页，而扩展地址只有准星拾取才采得到。
+        if TargetPicker.host(bundleID: bundleID, bundleURL: url,
+                             browserAppPaths: TargetPicker.httpsHandlerAppPaths()) != .app {
+            viewModel.showAlert(title: "automation.selectApp.browser.title".localized,
+                                message: "automation.selectApp.browser.message".localized)
+            return
+        }
         item.bundleIDs = [bundleID]
         item.targetKind = .app
         item.extensionOrigin = nil

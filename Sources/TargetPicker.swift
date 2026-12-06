@@ -17,6 +17,9 @@ struct PickedTarget {
 /// 准星拾取器（仿 Windows TargetPicker）：CGEventTap 全局接管鼠标，悬停高亮元素，
 /// 左键确认采集身份（bundleID + 代码签名 + 密码框 AXIdentifier + 浏览器扩展 URL），
 /// 右键 / Esc 取消。不铺全屏遮罩（否则 AXUIElementCopyElementAtPosition 会命中遮罩自身）。
+///
+/// 只有可注入的密码框才能选定（判据见 `PickEligibility`，与运行时检测对齐）：悬停时可选的
+/// 标绿、不可选的标红并写明原因；在不可选的位置点左键不采集、不退出，继续拾取。
 final class TargetPicker {
     /// 拾取期间强引用自己，防止临时创建的实例（TargetPicker().pick{...}）被 ARC 提前释放，
     /// 否则 event tap 回调 takeUnretainedValue 会访问已释放对象（hover 失效 + 左键崩溃）。
@@ -30,11 +33,25 @@ final class TargetPicker {
     private var hiddenWindows: [NSWindow] = []
     private var cursorPushed = false
     private let systemWide = AXUIElementCreateSystemWide()
+    /// 悬停结果缓存：鼠标在同一元素上移动时不重复做 AX 上行查询。
+    private var lastProbe: Probe?
+    /// 本机登记为 https 处理程序的 App 路径（= 浏览器），拾取开始时取一次。
+    private var browserAppPaths: Set<String> = []
+
+    /// 准星所指位置的预检结果。`element` 已归并到密码框本身（命中框内子元素时取其祖先）。
+    private struct Probe {
+        let hit: AXUIElement
+        let element: AXUIElement
+        let frame: CGRect?
+        let appName: String
+        let verdict: PickEligibility
+    }
 
     /// 在主线程调用；完成回调回主线程。
     func pick(completion: @escaping (PickedTarget?) -> Void) {
         TargetPicker.active = self   // 保活至 finish()
         self.completion = completion
+        browserAppPaths = Self.httpsHandlerAppPaths()
 
         // 隐藏 app 自身窗口，避免命中自己。
         hiddenWindows = NSApp.windows.filter { $0.isVisible }
@@ -104,20 +121,98 @@ final class TargetPicker {
     }
 
     private func updateHighlight(at point: CGPoint) {
-        guard let el = element(at: point) else { highlightView?.update(frame: nil, text: nil); return }
-        let f = axFrame(of: el)
-        let isSecure = (subrole(of: el) == (kAXSecureTextFieldSubrole as String) || role(of: el) == "AXSecureTextField")
-        let appName = NSRunningApplication(processIdentifier: pid(of: el) ?? -1)?.localizedName ?? "?"
-        let kindLabel = isSecure ? "🔒 密码框" : (role(of: el) ?? "元素")
-        highlightView?.update(frame: f, text: "\(appName) · \(kindLabel)")
+        guard let p = probe(at: point) else { highlightView?.update(frame: nil, text: nil, ok: false); return }
+        let ok = p.verdict == .eligible
+        highlightView?.update(frame: p.frame, text: "\(p.appName) · \(Self.hint(for: p.verdict))", ok: ok)
     }
 
     private func confirm(at point: CGPoint) {
-        // 先隐藏高亮，再取元素（避免命中覆盖层）。
-        highlightView?.update(frame: nil, text: nil)
+        // 不可注入的目标不采集也不退出：保持红框和原因，让用户接着找对的位置（Esc / 右键取消）。
+        guard let p = probe(at: point), p.verdict == .eligible, let target = capture(element: p.element) else {
+            NSSound.beep()
+            updateHighlight(at: point)
+            return
+        }
+        highlightView?.update(frame: nil, text: nil, ok: false)
         overlay?.orderOut(nil)
-        let target = element(at: point).flatMap { capture(element: $0) }
         finish(with: target)
+    }
+
+    // MARK: - 预检
+
+    private func probe(at point: CGPoint) -> Probe? {
+        guard let hit = element(at: point) else { lastProbe = nil; return nil }
+        if let last = lastProbe, CFEqual(last.hit, hit) { return last }
+        guard let p = pid(of: hit), let app = NSRunningApplication(processIdentifier: p) else {
+            lastProbe = nil; return nil
+        }
+        let field = secureField(atOrAbove: hit)
+        let el = field ?? hit
+        let host = Self.host(bundleID: app.bundleIdentifier ?? "", bundleURL: app.bundleURL, browserAppPaths: browserAppPaths)
+        var web = PickWebContext.none
+        var containerRole: String?
+        // 上行查询只在真有密码框、且属主不是整体不支持的浏览器时才做（绝大多数悬停都不需要）。
+        if field != nil, host != .otherBrowser {
+            (web, containerRole) = placement(of: el)
+        }
+        let verdict = PickEligibility.evaluate(host: host, isSecureField: field != nil, web: web, containerRole: containerRole)
+        let result = Probe(hit: hit, element: el, frame: axFrame(of: el),
+                           appName: app.localizedName ?? app.bundleIdentifier ?? "?", verdict: verdict)
+        lastProbe = result
+        return result
+    }
+
+    private func isSecureField(_ el: AXUIElement) -> Bool {
+        subrole(of: el) == (kAXSecureTextFieldSubrole as String) || role(of: el) == "AXSecureTextField"
+    }
+
+    /// 命中测试有时落在密码框内部的子元素（占位文字、内嵌按钮）上，往上看两层归并到密码框。
+    private func secureField(atOrAbove el: AXUIElement) -> AXUIElement? {
+        var node: AXUIElement? = el
+        for _ in 0..<3 {
+            guard let n = node else { return nil }
+            if isSecureField(n) { return n }
+            node = parent(of: n)
+        }
+        return nil
+    }
+
+    /// 从密码框上行：最近的 AXWebArea 是什么内容、最近的 AXSheet / AXWindow 是哪种容器。
+    private func placement(of el: AXUIElement) -> (PickWebContext, String?) {
+        var node: AXUIElement? = el
+        var web = PickWebContext.none
+        var depth = 0
+        while let n = node, depth < 20 {
+            let r = role(of: n)
+            if r == "AXWebArea", web == .none { web = PickWebContext.classify(webAreaURL: url(of: n)) }
+            if r == "AXSheet" || r == "AXWindow" { return (web, r) }
+            node = parent(of: n)
+            depth += 1
+        }
+        return (web, nil)
+    }
+
+    /// 属主进程归类。未收录的浏览器靠「是否登记为 https 处理程序」认出来。
+    static func host(bundleID: String, bundleURL: URL?, browserAppPaths: Set<String>) -> PickHost {
+        if BrowserExtensionDetector.browsers[bundleID] != nil { return .extensionBrowser }
+        if AuthContextDetector.webBrowserBundles.contains(bundleID) { return .otherBrowser }
+        if let bundleURL, browserAppPaths.contains(bundleURL.resolvingSymlinksInPath().path) { return .otherBrowser }
+        return .app
+    }
+
+    static func httpsHandlerAppPaths() -> Set<String> {
+        guard let probe = URL(string: "https://example.com") else { return [] }
+        return Set(NSWorkspace.shared.urlsForApplications(toOpen: probe).map { $0.resolvingSymlinksInPath().path })
+    }
+
+    private static func hint(for verdict: PickEligibility) -> String {
+        switch verdict {
+        case .eligible: return "automation.pick.hint.ok".localized
+        case .notPasswordField: return "automation.pick.reject.notPassword".localized
+        case .webPageField: return "automation.pick.reject.webPage".localized
+        case .unsupportedBrowser: return "automation.pick.reject.browser".localized
+        case .unsupportedPlacement: return "automation.pick.reject.placement".localized
+        }
     }
 
     private func finish(with target: PickedTarget?) {
@@ -137,6 +232,7 @@ final class TargetPicker {
         hiddenWindows.forEach { $0.makeKeyAndOrderFront(nil) }
         hiddenWindows = []
         completion = nil
+        lastProbe = nil
     }
 
     // MARK: - 身份采集
@@ -205,7 +301,7 @@ final class TargetPicker {
     /// 无 hash 路由的扩展（如 LastPass 的 …/webclient-extension-toolbar.html）退回用页面路径做判据；
     /// 以前兜底填 "#/"，而检测端是 `url.contains(fragment)`，URL 里根本没有 "#/" 就永远匹配不上。
     private func parseExtensionURL(_ urlStr: String) -> (String, String)? {
-        let extSchemes = ["chrome-extension://", "safari-web-extension://", "moz-extension://"]
+        let extSchemes = PickWebContext.extensionSchemes
         guard let scheme = extSchemes.first(where: { urlStr.hasPrefix($0) }) else { return nil }
         // origin = scheme + host + "/"
         let afterScheme = urlStr.dropFirst(scheme.count)
@@ -288,18 +384,20 @@ final class TargetPicker {
 private final class HighlightView: NSView {
     private var box: CGRect?
     private var label: String?
+    private var ok = false
     override var isFlipped: Bool { true }
 
-    func update(frame: CGRect?, text: String?) {
-        box = frame; label = text
+    func update(frame: CGRect?, text: String?, ok: Bool) {
+        box = frame; label = text; self.ok = ok
         DispatchQueue.main.async { [weak self] in self?.needsDisplay = true }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let box else { return }
-        NSColor.systemGreen.withAlphaComponent(0.9).setStroke()
+        let tint: NSColor = ok ? .systemGreen : .systemRed
+        tint.withAlphaComponent(0.9).setStroke()
         let path = NSBezierPath(rect: box); path.lineWidth = 3; path.stroke()
-        NSColor.systemGreen.withAlphaComponent(0.12).setFill(); path.fill()
+        tint.withAlphaComponent(0.12).setFill(); path.fill()
         guard let label else { return }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: .medium),
@@ -310,8 +408,11 @@ private final class HighlightView: NSView {
         let pad: CGFloat = 6
         var cardY = box.maxY + 4
         if cardY + textSize.height + pad * 2 > bounds.height { cardY = box.minY - textSize.height - pad * 2 - 4 }
-        let card = CGRect(x: box.minX, y: cardY, width: textSize.width + pad * 2, height: textSize.height + pad * 2)
-        NSColor.black.withAlphaComponent(0.8).setFill()
+        // 整屏大小的元素（桌面、全屏窗口）信息卡会跑到屏幕外，夹回可见范围。
+        cardY = min(max(cardY, 4), bounds.height - textSize.height - pad * 2 - 4)
+        let cardX = min(max(box.minX, 4), max(4, bounds.width - textSize.width - pad * 2 - 4))
+        let card = CGRect(x: cardX, y: cardY, width: textSize.width + pad * 2, height: textSize.height + pad * 2)
+        (ok ? NSColor.black.withAlphaComponent(0.8) : NSColor.systemRed.withAlphaComponent(0.92)).setFill()
         NSBezierPath(roundedRect: card, xRadius: 4, yRadius: 4).fill()
         text.draw(at: CGPoint(x: card.minX + pad, y: card.minY + pad), withAttributes: attrs)
     }
