@@ -1,0 +1,19 @@
+name: Packaging preservation tests
+on:
+  pull_request:
+  push:
+    branches: [main, "codex/explicit-preserve-uninstaller"]
+permissions:
+  contents: read
+jobs:
+  packaging:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          bash -n packaging/build-pkg.sh packaging/render-uninstaller.sh packaging/uninstall-postinstall
+          bash packaging/test-postinstall.sh
+          bash packaging/test-repair-postinstall.sh
+          bash packaging/test-uninstall-postinstall.sh
+          python3 packaging/test-preserve-uninstall.py
