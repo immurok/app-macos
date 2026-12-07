@@ -167,6 +167,8 @@ final class TestHooks {
         case "OTA": handleOta(conn, req)
         case "OTA_ABORT": handleOtaAbort(conn)
         case "OTA_RAW": handleOtaRaw(conn, req)
+        case "IDENTIFY_START": handleIdentifyStart(conn)
+        case "IDENTIFY_STOP": handleIdentifyStop(conn)
         case "DISCONNECT": handleDisconnect(conn)
         case "RECONNECT": handleReconnect(conn)
         default:
@@ -195,10 +197,47 @@ final class TestHooks {
             "slot_bitmap": Int(slot?.0 ?? 0),
             "slot_active": Int(slot?.1 ?? 0),
         ]
+        j["identify"] = identifySnapshot()
         if let b = batt { j["batt_mv"] = b.mv; j["batt_pct"] = b.pct }
         if let c = conn_ { j["conn"] = ["interval": Int(c.interval), "latency": Int(c.latency), "timeout": Int(c.timeout)] }
         let data = try! JSONSerialization.data(withJSONObject: j, options: [.sortedKeys])
         conn.send("OK:" + String(data: data, encoding: .utf8)!)
+    }
+
+    // MARK: Fingerprint identify mode (Settings → Test Fingerprint)
+
+    /// identify 会话快照：{"active":Bool,"slot":Int|-1}。slot = 最近一次识别出的槽，
+    /// -1 = 尚未识别。handleClient 跑在 global queue，main.sync 不会死锁。
+    private func identifySnapshot() -> [String: Any] {
+        DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                let st = FingerprintIdentifyController.shared.state
+                return ["active": st.isActive, "slot": st.matchedSlot ?? -1]
+            }
+        }
+    }
+
+    /// 进入识别模式（等同点击「测试指纹」，但不依赖设置窗口是否打开）。
+    /// 之后触摸已存手指 → RX 上出 FPMATCH:<slot>，且 STATE.identify.slot 更新；
+    /// 解锁 / 注入 / 长按锁屏全部被抑制，直到 IDENTIFY_STOP 或 30s 无匹配超时。
+    private func handleIdentifyStart(_ conn: TestConn) {
+        guard ble.testIsConnected else { conn.send("ERR:NOT_CONNECTED"); return }
+        let started: Bool = DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                let c = FingerprintIdentifyController.shared
+                guard !c.isActive else { return false }
+                c.start()
+                return true
+            }
+        }
+        conn.send(started ? "OK" : "ERR:BUSY")
+    }
+
+    private func handleIdentifyStop(_ conn: TestConn) {
+        DispatchQueue.main.sync {
+            MainActor.assumeIsolated { FingerprintIdentifyController.shared.close() }
+        }
+        conn.send("OK")
     }
 
     private func handleCmd(_ conn: TestConn, _ req: TestRequest) {

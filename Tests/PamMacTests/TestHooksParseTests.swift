@@ -18,6 +18,11 @@ final class TestHooksParseTests: XCTestCase {
         XCTAssertEqual(r?.name, "OTA")
         XCTAssertEqual(r?.rest, "/tmp/a:b.imfw")
     }
+    func testIdentifyCommands() {
+        XCTAssertEqual(TestRequest.parse("TEST:IDENTIFY_START")?.name, "IDENTIFY_START")
+        XCTAssertEqual(TestRequest.parse("TEST:IDENTIFY_START")?.args, [])
+        XCTAssertEqual(TestRequest.parse("TEST:IDENTIFY_STOP")?.name, "IDENTIFY_STOP")
+    }
     func testNotTest() {
         XCTAssertNil(TestRequest.parse("PING"))
         XCTAssertNil(TestRequest.parse("TEST:"))

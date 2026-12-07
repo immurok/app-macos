@@ -110,6 +110,7 @@
     <li><a href="#uninstall">卸载说明</a></li>
     <li><a href="#f-pair">功能 1：设备配对</a></li>
     <li><a href="#f-fp">功能 2：指纹管理</a></li>
+    <li><a href="#f-fp-identify">功能 2b：测试指纹（识别）</a></li>
     <li><a href="#f-keys">功能 3：密钥与凭证管理</a></li>
     <li><a href="#f-unlock">功能 4：锁屏解锁</a></li>
     <li><a href="#f-sudo">功能 5：sudo 授权</a></li>
@@ -288,6 +289,24 @@ defaults delete com.immurok.app 2>/dev/null</code></pre>
     <li>对已录入指纹点击"重命名"修改名称；点击"删除"移除。</li>
   </ol>
   <div class="expect"><span class="lbl">预期效果</span>录入过程显示实时进度（采集次数 / 抬起手指提示），完成后列表新增条目；重命名即时生效；删除后该指纹不再能解锁/授权。</div>
+</div>
+
+<div class="feature" id="f-fp-identify">
+  <h3>功能 2b · 测试指纹（识别是哪根手指）</h3>
+  <div class="meta"><span class="tag">0x21 page_id</span><span class="tag">无需改固件</span></div>
+  <p><span class="lbl">简介</span>设备页的"测试指纹"会识别触摸的是哪一个已存指纹，方便在重命名或删除前分清哪根手指对应哪一项。它不发 AUTH_REQUEST（成功回包不带槽号），而是等设备空闲时主动推送的签名匹配通知 0x21，其 page_id 即录入槽号。<strong>弹窗打开期间触摸不触发任何其他动作：不解锁屏幕、不批准 PAM/sudo、不注入密码或运行自动化，长按也不会锁屏。</strong>"主机切换"指纹无法识别（设备会先切换主机并重启，不上报）。</p>
+  <p><span class="lbl">操作顺序</span></p>
+  <ol class="steps">
+    <li>设置 → 设备 → 指纹管理 → 点击"测试指纹识别"。弹窗显示"请触摸一根已录入的手指…"并开始 30 秒倒计时。</li>
+    <li>触摸一根已录入的手指。弹窗显示"已识别：手指 N"（若已重命名则为"已识别：名称（手指 N）"），对应指纹图标绿色高亮。</li>
+    <li>点击"重命名"，输入名称后按回车，图标下的名称立即更新；按 Esc 则取消。</li>
+    <li>换一根已录入的手指触摸：提示与高亮随之移动。触摸未录入的手指：设备闪红灯，弹窗不变。</li>
+    <li>弹窗打开期间长按手指 ≥1 秒：屏幕<strong>不应</strong>锁定。</li>
+    <li>点击"完成"：高亮消失，触摸恢复正常解锁/授权。</li>
+    <li>再次点击"测试指纹识别"，30 秒内不触摸：弹窗自动关闭。</li>
+    <li>在指纹列表中把鼠标移到名称上：出现"点击重命名"提示和文本光标；点击后按 Esc 取消且不保存。</li>
+  </ol>
+  <div class="expect"><span class="lbl">预期效果</span>每次触摸都识别出正确的槽位；弹窗打开期间不发生解锁、PAM 批准、注入或锁屏；识别出手指后弹窗保持到手动关闭；没有任何识别时 30 秒后自动关闭。自动化：<code>TEST:IDENTIFY_START</code> → 触摸 → <code>TEST:STATE</code> 返回 <code>"identify":{"active":true,"slot":N}</code> → <code>TEST:IDENTIFY_STOP</code> → <code>"active":false</code>。</div>
 </div>
 
 <!-- 3 密钥管理 -->
