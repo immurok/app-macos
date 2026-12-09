@@ -6,6 +6,8 @@ enum AuthContext {
     case none
     case secureField(item: AutomationItem, field: AXUIElement, sheet: AXUIElement)
     case appStoreConfirmSheet(item: AutomationItem, sheet: AXUIElement)
+    /// Passkey sign-in sheet: no password field yet, Continue has to be pressed first (see PasskeySignInSheet).
+    case passkeySignIn(item: AutomationItem, continueButton: AXUIElement)
 }
 
 /// 在主动指纹路径被触发时，检索当前焦点上下文并分类。单一职责、无副作用。
@@ -50,6 +52,13 @@ struct AuthContextDetector {
                 break path1
             }
             return .secureField(item: item, field: focused, sheet: hit.container)
+        }
+
+        // Path 1b) Passkey sign-in sheet on the frontmost browser window. It has no password field
+        //   yet: the caller presses Continue, and the Mac password prompt that follows is filled
+        //   through Path 1. Only an item that can fill that prompt enables this path.
+        if let hit = passkeySignInContinueButton(appItems: appItems) {
+            return .passkeySignIn(item: hit.item, continueButton: hit.button)
         }
 
         // Path 2) 定向下行扫描：1Password 桌面锁定窗 / 扩展浮层（rightArrow 策略），以及 Passwords
@@ -149,10 +158,67 @@ struct AuthContextDetector {
         return .notPresent
     }
 
+    /// Path 1b body. The sheet must hang off the frontmost browser's focused or main window (an
+    /// attached AXSheet, which web content can't produce) and carry the AuthenticationServices
+    /// identifiers. Whether to press is `PasskeySignInSheet.shouldPressContinue`.
+    private func passkeySignInContinueButton(appItems: [AutomationItem]) -> (item: AutomationItem, button: AXUIElement)? {
+        guard let item = appItems.first(where: {
+                  $0.submitStrategy == .generic && $0.matches(bundleID: PasskeySignInSheet.passwordFieldOwnerBundleID)
+              }),
+              let front = NSWorkspace.shared.frontmostApplication,
+              let bundleID = front.bundleIdentifier,
+              Self.webBrowserBundles.contains(bundleID),
+              let appEl = AXAppProbe.responsiveApplication(pid: front.processIdentifier, tag: "passkey-sheet")
+        else { return nil }
+
+        // With a sheet attached, AXFocusedWindow may be the sheet itself rather than its window.
+        // The AuthorizationView sheet is the attached sheet or nested one level inside it.
+        var attached: [AXUIElement] = []
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            guard let w = copyElement(appEl, attr) else { continue }
+            attached += role(of: w) == "AXSheet" ? [w] : children(of: w).filter { role(of: $0) == "AXSheet" }
+        }
+        guard let sheet = (attached + attached.flatMap { children(of: $0) }).first(where: {
+            role(of: $0) == "AXSheet" && identifier(of: $0) == PasskeySignInSheet.sheetIdentifier
+        }) else { return nil }
+
+        var continueButtons: [AXUIElement] = []
+        var credentialRows = 0
+        func walk(_ el: AXUIElement, depth: Int) {
+            guard depth < 8 else { return }
+            for kid in children(of: el) {
+                switch role(of: kid) {
+                case "AXButton":
+                    if identifier(of: kid) == PasskeySignInSheet.continueButtonIdentifier { continueButtons.append(kid) }
+                case "AXTable", "AXOutline":
+                    credentialRows += children(of: kid).filter { role(of: $0) == "AXRow" }.count
+                default:
+                    walk(kid, depth: depth + 1)
+                }
+            }
+        }
+        walk(sheet, depth: 0)
+        let enabled = continueButtons.first.flatMap { isEnabled($0) }
+        guard PasskeySignInSheet.shouldPressContinue(credentialRows: credentialRows,
+                                                     continueButtons: continueButtons.count,
+                                                     continueEnabled: enabled) else {
+            NSLog("AuthContextDetector: passkey sheet not confirmed by touch — rows=%ld continue=%ld enabled=%@",
+                  credentialRows, continueButtons.count, enabled.map { $0 ? "1" : "0" } ?? "nil")
+            return nil
+        }
+        return (item, continueButtons[0])
+    }
+
     private func identifier(of el: AXUIElement) -> String? {
         var ref: CFTypeRef?
         AXUIElementCopyAttributeValue(el, kAXIdentifierAttribute as CFString, &ref)
         return ref as? String
+    }
+
+    private func isEnabled(_ el: AXUIElement) -> Bool? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &ref) == .success else { return nil }
+        return ref as? Bool
     }
 
     // MARK: - AX helpers

@@ -62,4 +62,28 @@ enum AutomationInjection {
             }
         }
     }
+
+    /// How long to wait for the Mac password prompt after pressing Continue on the passkey sheet.
+    static let passkeyPasswordWait: TimeInterval = 3.0
+
+    /// Passkey sign-in sheet (see PasskeySignInSheet): press Continue, wait for the Mac password
+    /// prompt that replaces the sheet's content, and fill it like any other field of the item.
+    /// Polls every 100 ms; if no field of the item appears in time, gives up without typing anything.
+    /// Returns true when the password was injected.
+    @MainActor
+    static func continuePasskeySignIn(item: AutomationItem, continueButton: AXUIElement) async -> Bool {
+        let err = AXUIElementPerformAction(continueButton, kAXPressAction as CFString)
+        LogManager.shared.log("[inject] passkey sign-in sheet → press 'Continue' (AXError=\(err.rawValue))")
+        guard err == .success else { return false }
+        let polls = Int(passkeyPasswordWait * 10)
+        for attempt in 1...polls {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if case .secureField(let hit, let field, let sheet) = AuthContextDetector().detect(only: [item]) {
+                LogManager.shared.log("[inject] passkey password prompt ready (+\(attempt * 100)ms)")
+                return injectSecret(item: hit, field: field, sheet: sheet)
+            }
+        }
+        LogManager.shared.log("[inject] passkey password prompt did not appear → give up")
+        return false
+    }
 }

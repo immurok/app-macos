@@ -27,6 +27,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // auth branch — a bare match with no auth context (e.g. long-press to
     // lock with no dialog visible) leaves this nil so the lock can fire.
     private var lastAuthFlowAt: Date?
+    /// Passkey sign-in in progress: Continue pressed, waiting for the Mac password prompt.
+    private var passkeySignInInFlight = false
     private static let lockSuppressWindow: TimeInterval = 3.0
 
     // (Password now stored in Keychain, not received via BLE)
@@ -301,6 +303,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             // ===== 密码注入检测（阶段 2：Passwords 登录密码真注入，其余仍只 log）=====
             // pending-PAM 已在上方早返回（PAM 优先仲裁天然满足），此处只可能是主动路径。
+            // A touch while the passkey flow waits for the password prompt: ignore it, so Continue
+            // isn't pressed twice and the password isn't injected twice.
+            if passkeySignInInFlight {
+                LogManager.shared.log("[inject] passkey sign-in in progress, ignoring touch")
+                return
+            }
             let detectT0 = CFAbsoluteTimeGetCurrent()
             let injectionContext = AuthContextDetector().detect()
             let detectMs = Int((CFAbsoluteTimeGetCurrent() - detectT0) * 1000)
@@ -321,6 +329,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 LogManager.shared.log("[inject/detect] App Store confirm page, no stored password")
+            case .passkeySignIn(let item, let continueButton):
+                // Two steps: press Continue, then fill the Mac password prompt that follows with the item's password.
+                guard ImmurokSecurity.shared.hasSecret(service: item.secretService) else {
+                    LogManager.shared.log("[inject/detect] passkey sheet item=\(item.name) no stored password, fall through")
+                    break
+                }
+                lastAuthFlowAt = Date()
+                passkeySignInInFlight = true
+                defer { passkeySignInInFlight = false }
+                if await AutomationInjection.continuePasskeySignIn(item: item, continueButton: continueButton) {
+                    lastAuthFlowAt = Date()
+                }
+                return
             case .none:
                 // 诊断：注入未触发时记录前台 App + 焦点元素子角色，便于 on-device 定位
                 //（未命中白名单/签名、焦点非 AXSecureTextField、或找不到容器都会落到这里）。
