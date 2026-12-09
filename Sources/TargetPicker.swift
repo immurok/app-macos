@@ -163,7 +163,7 @@ final class TargetPicker {
     }
 
     private func isSecureField(_ el: AXUIElement) -> Bool {
-        subrole(of: el) == (kAXSecureTextFieldSubrole as String) || role(of: el) == "AXSecureTextField"
+        AXSecureField.matches(el)
     }
 
     /// 命中测试有时落在密码框内部的子元素（占位文字、内嵌按钮）上，往上看两层归并到密码框。
@@ -329,9 +329,6 @@ final class TargetPicker {
     }
     private func role(of el: AXUIElement) -> String? {
         var v: CFTypeRef?; AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v); return v as? String
-    }
-    private func subrole(of el: AXUIElement) -> String? {
-        var v: CFTypeRef?; AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &v); return v as? String
     }
     private func axIdentifier(of el: AXUIElement) -> String? {
         var v: CFTypeRef?

@@ -160,7 +160,7 @@ struct AuthContextDetector {
     /// 系统级焦点元素若是安全密码框则返回它，否则 nil。
     private func systemWideFocusedSecureField() -> AXUIElement? {
         guard let focused = copyElement(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute),
-              subrole(of: focused) == (kAXSecureTextFieldSubrole as String) else { return nil }
+              AXSecureField.matches(focused) else { return nil }
         return focused
     }
 
@@ -268,7 +268,7 @@ struct AuthContextDetector {
             let node = AXNode.snapshot(el)
             let r = node.role
             let win = (r == "AXWindow" || r == "AXSheet") ? el : nearestWindow
-            if node.subrole == (kAXSecureTextFieldSubrole as String) || r == "AXSecureTextField" {
+            if node.isSecureField {
                 results.append((el, win))
                 return   // 命中即止，不下钻密码框内部
             }

@@ -13,6 +13,8 @@ enum AutomationInjection {
         LogManager.shared.log("[inject] secure field (\(item.name)) strategy=\(item.submitStrategy)")
         let injector = AuthInjector()
         injector.focus(field)
+        // 注入前记下置灰的按钮：注入后变可用的那个就是提交键（见 AuthInjector.submit）。
+        let armed = item.submitStrategy == .generic ? injector.disabledButtons(in: sheet) : []
         injector.inject(pw, into: field)
         // rightArrow(1Password) / belowButton(Bitwarden) 是 Chromium 网页表单：需专用提交
         //（鼠标点击解锁按钮，SEI 拦回车、AXPress 空操作）+ 稍长延时；Apple 原生框走通用 submit。
@@ -21,7 +23,7 @@ enum AutomationInjection {
             switch item.submitStrategy {
             case .rightArrow:  injector.submitOnePassword(field: field, container: sheet)
             case .belowButton: injector.submitBitwarden(field: field, container: sheet)
-            default:           injector.submit(container: sheet, field: field)
+            default:           injector.submit(container: sheet, field: field, armedCandidates: armed)
             }
         }
         return true

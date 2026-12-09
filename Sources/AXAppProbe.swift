@@ -1,4 +1,6 @@
+import AppKit
 import ApplicationServices
+import AuthInjectionKit
 import Foundation
 
 /// 目标进程 AX 响应性探测。
@@ -39,27 +41,52 @@ enum AXAppProbe {
     static let scanTimeBudget: CFAbsoluteTime = 1.0
 }
 
-/// 一次 IPC 读回 role / subrole / children。逐个读取是 3 次 IPC，每次都要占用目标 App 主线程；
-/// 合并后遍历同样规模的 AX 树，对目标 App 的打扰降到约 1/3。
+/// 一次 IPC 读回 role / subrole / roleDescription / children。逐个读取是多次 IPC，每次都要占用
+/// 目标 App 主线程；合并后遍历同样规模的 AX 树，对目标 App 的打扰降到约 1/3。
 enum AXNode {
     struct Snapshot {
         let role: String?
         let subrole: String?
+        let roleDescription: String?
         let children: [AXUIElement]
+
+        /// 是不是密码输入框（含 Qt 那种不带 subrole 的，见 SecureFieldClassifier）。
+        var isSecureField: Bool {
+            SecureFieldClassifier.isSecureField(role: role, subrole: subrole, roleDescription: roleDescription,
+                                                secureRoleDescriptions: AXSecureField.roleDescriptions)
+        }
     }
 
-    private static let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXChildrenAttribute] as CFArray
+    private static let attributes = [kAXRoleAttribute, kAXSubroleAttribute,
+                                     kAXRoleDescriptionAttribute, kAXChildrenAttribute] as CFArray
 
     static func snapshot(_ el: AXUIElement) -> Snapshot {
         var values: CFArray?
         // options 为空（非 stopOnError）：缺失的属性在结果数组里以 AXValue(error) 占位，
         // 下面的 as? 转换自然得到 nil / 空数组。
         guard AXUIElementCopyMultipleAttributeValues(el, attributes, AXCopyMultipleAttributeOptions(rawValue: 0), &values) == .success,
-              let arr = values as? [AnyObject], arr.count == 3 else {
-            return Snapshot(role: nil, subrole: nil, children: [])
+              let arr = values as? [AnyObject], arr.count == 4 else {
+            return Snapshot(role: nil, subrole: nil, roleDescription: nil, children: [])
         }
         return Snapshot(role: arr[0] as? String,
                         subrole: arr[1] as? String,
-                        children: (arr[2] as? [AXUIElement]) ?? [])
+                        roleDescription: arr[2] as? String,
+                        children: (arr[3] as? [AXUIElement]) ?? [])
+    }
+}
+
+/// 单个元素的密码框判定。检测、拾取共用这一处，保证「拾取时能选的，运行时也认得出」。
+enum AXSecureField {
+    /// 认可的安全框角色描述：英文原文 + 本进程语言下系统给的那一句。
+    /// Qt 应用（Enpass）不上报 subrole，只能靠这句话认；它在自己进程里取系统文案，没有 .lproj 的
+    /// App 恒为英文，带 .lproj 的跟随系统语言（与本进程同语言时由第二项覆盖）。
+    static let roleDescriptions: Set<String> = {
+        var set: Set<String> = [SecureFieldClassifier.englishSecureRoleDescription]
+        if let local = NSAccessibility.Role.textField.description(with: .secureTextField) { set.insert(local) }
+        return set
+    }()
+
+    static func matches(_ el: AXUIElement) -> Bool {
+        AXNode.snapshot(el).isSecureField
     }
 }

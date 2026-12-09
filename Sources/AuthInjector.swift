@@ -34,9 +34,21 @@ struct AuthInjector {
     ///    `kAXConfirmAction`（AX 动作，Secure Event Input 拦不到）；
     /// 3. 再不行退回合成回车（secure field + SEI 可能拦，best-effort）。
     /// `field` 可选：App Store 确认页（按 Install）时没有输入框，传 nil 只走按钮路径。
+    /// - Parameter armedCandidates: 注入**之前**处于禁用状态的按钮（`disabledButtons(in:)`）。
+    ///   其中注入后变成可用的那一个就是提交按钮：很多解锁界面在密码框为空时把提交键置灰。
+    ///   这个信号不靠标题、不靠位置，对没有 `AXDefaultButton` 的非原生界面（Qt 的 Enpass：解锁
+    ///   箭头嵌在密码框里，窗口里还混着侧栏的一堆按钮）是最可靠的判据。恰好一个才用。
     @discardableResult
-    func submit(container: AXUIElement, field: AXUIElement? = nil) -> Bool {
+    func submit(container: AXUIElement, field: AXUIElement? = nil, armedCandidates: [AXUIElement] = []) -> Bool {
         logCandidates(container)
+
+        // 0a) 注入后由禁用变可用的按钮
+        let armed = armedCandidates.filter { isEnabled($0) }
+        if armed.count == 1 {
+            logLine("submit → press button enabled by input '\(title(of: armed[0]) ?? "?")'")
+            if AXUIElementPerformAction(armed[0], kAXPressAction as CFString) == .success { return true }
+            logLine("enabled-by-input button press failed, fall back")
+        }
 
         // 0) 默认按钮（回车目标）
         if let def = defaultButton(near: container) {
@@ -151,6 +163,19 @@ struct AuthInjector {
         }
         logLine("submitBitwarden: unlock button not located geometrically, falling back to generic submit")
         return submit(container: container, field: field)
+    }
+
+    /// 容器里当前禁用的按钮。注入前调用，结果交给 `submit(armedCandidates:)`。
+    func disabledButtons(in container: AXUIElement) -> [AXUIElement] {
+        collectButtons(container, maxDepth: 6).filter { !isEnabled($0) }
+    }
+
+    /// 读不到 AXEnabled 时按可用处理（不把它算进「禁用」集合）。
+    private func isEnabled(_ el: AXUIElement) -> Bool {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &ref) == .success,
+              let on = ref as? Bool else { return true }
+        return on
     }
 
     // MARK: - 主按钮定位（默认/取消按钮 + 诊断）
