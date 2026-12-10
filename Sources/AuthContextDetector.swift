@@ -216,6 +216,131 @@ struct AuthContextDetector {
         return .notPresent
     }
 
+    // MARK: - Sign in with Apple (Apple Watch / password page)
+
+    /// 「通过 Apple 登录」在浏览器里弹出的确认 sheet。没有 Touch ID 时（合盖等）它先显示
+    /// 「Approve with Apple Watch or enter your password」页，只有「使用密码…」和「取消」；
+    /// 按下后同一 sheet 原地出现 Mac 登录密码框 + [Continue, Cancel]。
+    enum SignInWithApplePage {
+        /// 外层「Apple 账户」sheet，只有一个账户、「Sign In」(id=SIWA_CONTINUE_BUTTON) 可用、上面没有叠对话框。
+        case signIn(item: AutomationItem, button: AXUIElement)
+        case usePassword(item: AutomationItem, button: AXUIElement)
+        case password(item: AutomationItem, field: AXUIElement, container: AXUIElement)
+    }
+
+    static let signInWithAppleExtensionBundleID = "com.apple.AuthKitUI.AKAppSSOExtension"
+    static let authorizationRemoteViewBundleID = "com.apple.AuthKitUI.AKAuthorizationRemoteViewService"
+
+    /// 识别上述 sheet。实测结构（macOS 27，Safari）：
+    ///   浏览器窗口 > AXSheet > AXSheet（Sign in with Apple，含 id=SIWA_CONTINUE_BUTTON）
+    ///     > AXSheet > AXGroup(AXHostingView，属主 AKAppSSOExtension)
+    ///         AXImage×2、说明文字×2、AXButton「使用密码…」、AXButton「取消」
+    ///   按下后：… AXTextField(AXSecureTextField，属主 AKAuthorizationRemoteViewService)、
+    ///           AXButton「Continue」、AXButton「取消」
+    /// 这时系统级焦点是 nil，所以 detect() 的 Path 1 认不出密码框，要在这里直接扫。
+    /// 条件：
+    /// - 有启用的 generic 条目覆盖 AKAuthorizationRemoteViewService（内置 Passwords），填的是 Mac 登录密码；
+    /// - 前台是浏览器，只看它的焦点/主窗口下的 AXSheet（网页内容造不出 AXSheet）；
+    /// - 承载视图属主是 Apple 平台签名的 AKAppSSOExtension，密码框属主是 Apple 平台签名的
+    ///   AKAuthorizationRemoteViewService；
+    /// - 「使用密码…」页：无输入框、有图标、恰好两个按钮且第一个以省略号结尾（各语言通用）；
+    /// - 密码页：恰好一个密码框、无其它输入框、恰好两个按钮。
+    func signInWithApplePage() -> SignInWithApplePage? {
+        guard let item = AutomationStore.shared.enabledItems().first(where: {
+                  $0.targetKind == .app && $0.submitStrategy == .generic && !$0.isTouchIDAutoFill
+                      && $0.matches(bundleID: Self.authorizationRemoteViewBundleID) }),
+              let front = NSWorkspace.shared.frontmostApplication,
+              let frontBundle = front.bundleIdentifier, Self.webBrowserBundles.contains(frontBundle),
+              let appEl = AXAppProbe.responsiveApplication(pid: front.processIdentifier, tag: "siwa-scan")
+        else { return nil }
+        var windows: [AXUIElement] = []
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            if let w = copyElement(appEl, attr as String), !windows.contains(where: { CFEqual($0, w) }) { windows.append(w) }
+        }
+        for window in windows {
+            let hosts = hostingViews(underSheetsOf: window, depth: 0)
+            if hosts.isEmpty, let button = siwaSignInButton(underSheetsOf: window, depth: 0) {
+                return button
+            }
+            for host in hosts {
+                guard let hostPID = ownerPID(of: host),
+                      NSRunningApplication(processIdentifier: hostPID)?.bundleIdentifier == Self.signInWithAppleExtensionBundleID
+                else { continue }
+                let kids = children(of: host)
+                let buttons = kids.filter { role(of: $0) == "AXButton" }
+                let secure = kids.filter { subrole(of: $0) == (kAXSecureTextFieldSubrole as String) }
+                let otherFields = kids.filter { role(of: $0) == "AXTextField" && subrole(of: $0) != (kAXSecureTextFieldSubrole as String) }
+                guard buttons.count == 2, otherFields.isEmpty else { continue }
+                guard InjectionWhitelist.processSatisfies(pid: hostPID, bundleID: Self.signInWithAppleExtensionBundleID,
+                                                          signing: .applePlatform) else { return nil }
+                if secure.isEmpty {
+                    let label = buttonLabel(buttons[0])
+                    guard kids.contains(where: { role(of: $0) == "AXImage" }),
+                          label.hasSuffix("…") || label.hasSuffix("...") else { continue }
+                    return .usePassword(item: item, button: buttons[0])
+                }
+                guard secure.count == 1, let fieldPID = ownerPID(of: secure[0]),
+                      NSRunningApplication(processIdentifier: fieldPID)?.bundleIdentifier == Self.authorizationRemoteViewBundleID,
+                      InjectionWhitelist.passesSigning(for: item, pid: fieldPID, bundleID: Self.authorizationRemoteViewBundleID)
+                else { return nil }
+                return .password(item: item, field: secure[0], container: host)
+            }
+        }
+        return nil
+    }
+
+    /// 外层「Apple 账户」sheet 的「Sign In」按钮（只沿 AXSheet 下行，最多 4 层）。
+    /// 要求：按钮 id=SIWA_CONTINUE_BUTTON 且可用、属主是 Apple 平台签名的 AKAppSSOExtension、
+    /// 同一 sheet 里恰好一个账户列表（AXScrollArea）、上面没有再叠子 sheet（Apple Watch / 密码页）。
+    /// 有 Touch ID 时这个 sheet 只显示「Continue with Touch ID」文字、没有这个按钮，自然不命中。
+    private func siwaSignInButton(underSheetsOf el: AXUIElement, depth: Int) -> SignInWithApplePage? {
+        guard depth <= 4 else { return nil }
+        for c in children(of: el) where role(of: c) == "AXSheet" {
+            let kids = children(of: c)
+            if let button = kids.first(where: { role(of: $0) == "AXButton" && identifier(of: $0) == "SIWA_CONTINUE_BUTTON" }) {
+                var enabledRef: CFTypeRef?
+                AXUIElementCopyAttributeValue(button, kAXEnabledAttribute as CFString, &enabledRef)
+                guard (enabledRef as? Bool) == true,
+                      !kids.contains(where: { role(of: $0) == "AXSheet" }),
+                      kids.filter({ role(of: $0) == "AXScrollArea" }).count == 1,
+                      let pid = ownerPID(of: button),
+                      NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == Self.signInWithAppleExtensionBundleID,
+                      InjectionWhitelist.processSatisfies(pid: pid, bundleID: Self.signInWithAppleExtensionBundleID,
+                                                          signing: .applePlatform),
+                      let item = AutomationStore.shared.enabledItems().first(where: {
+                          $0.targetKind == .app && $0.submitStrategy == .generic && !$0.isTouchIDAutoFill
+                              && $0.matches(bundleID: Self.authorizationRemoteViewBundleID) })
+                else { return nil }
+                return .signIn(item: item, button: button)
+            }
+            if let found = siwaSignInButton(underSheetsOf: c, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+
+    /// 窗口下（只沿 AXSheet 下行，最多 4 层）的 AXHostingView 分组。
+    private func hostingViews(underSheetsOf el: AXUIElement, depth: Int) -> [AXUIElement] {
+        guard depth <= 4 else { return [] }
+        var result: [AXUIElement] = []
+        for c in children(of: el) {
+            if role(of: c) == "AXSheet" {
+                result += hostingViews(underSheetsOf: c, depth: depth + 1)
+            } else if depth > 0, role(of: c) == "AXGroup", subrole(of: c) == "AXHostingView" {
+                result.append(c)
+            }
+        }
+        return result
+    }
+
+    private func buttonLabel(_ button: AXUIElement) -> String {
+        for name in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            var ref: CFTypeRef?
+            AXUIElementCopyAttributeValue(button, name as CFString, &ref)
+            if let s = ref as? String, !s.isEmpty { return s }
+        }
+        return ""
+    }
+
     private func identifier(of el: AXUIElement) -> String? {
         var ref: CFTypeRef?
         AXUIElementCopyAttributeValue(el, kAXIdentifierAttribute as CFString, &ref)

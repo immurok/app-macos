@@ -344,6 +344,52 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 LogManager.shared.log("[inject/detect] no match front=\(frontBundle) owner=\(focusedOwner) focusedSubrole=\(focusedSubrole) +\(detectMs)ms")
             }
 
+            // 「通过 Apple 登录」sheet 的 Apple Watch / 密码页（没有 Touch ID 时出现）：按「使用密码…」，
+            // 等密码框出现后经 Passwords 条目填入 Mac 登录密码（见 AuthContextDetector.signInWithApplePage）。
+            if case .none = injectionContext {
+                if self.signInWithAppleInFlight {
+                    LogManager.shared.log("[inject] Sign in with Apple: already in progress, ignore touch")
+                    return
+                }
+                switch AuthContextDetector().signInWithApplePage() {
+                case .password(let item, let field, let container)?:
+                    if self.injectAutomationSecret(item: item, field: field, sheet: container) {
+                        LogManager.shared.log("[inject] Sign in with Apple password page → filled (\(item.name))")
+                        return
+                    }
+                    LogManager.shared.log("[inject] Sign in with Apple password page, item \(item.name) has no stored password")
+                    return
+                case .signIn(let item, let button)?:
+                    guard ImmurokSecurity.shared.loadSecret(service: item.secretService) != nil else {
+                        LogManager.shared.log("[inject] Sign in with Apple, item \(item.name) has no stored password → skip")
+                        return
+                    }
+                    self.lastAuthFlowAt = Date()
+                    let err = AXUIElementPerformAction(button, kAXPressAction as CFString)
+                    LogManager.shared.log("[inject] Sign in with Apple → press 'Sign In' (AXError=\(err.rawValue))")
+                    if err == .success {
+                        self.signInWithAppleInFlight = true
+                        self.awaitSignInWithApplePasswordField(attempt: 0, usePasswordPressed: false)
+                    }
+                    return
+                case .usePassword(let item, let button)?:
+                    guard ImmurokSecurity.shared.loadSecret(service: item.secretService) != nil else {
+                        LogManager.shared.log("[inject] Sign in with Apple, item \(item.name) has no stored password → skip")
+                        return
+                    }
+                    self.lastAuthFlowAt = Date()
+                    let err = AXUIElementPerformAction(button, kAXPressAction as CFString)
+                    LogManager.shared.log("[inject] Sign in with Apple → press 'Use Password…' (AXError=\(err.rawValue))")
+                    if err == .success {
+                        self.signInWithAppleInFlight = true
+                        self.awaitSignInWithApplePasswordField(attempt: 0, usePasswordPressed: true)
+                    }
+                    return
+                case nil:
+                    break
+                }
+            }
+
             // Touch ID auto-fill（Automation 内置条目）：LocalAuthentication 认证框（coreautha，如 Chrome
             // 填充密码、「隐私与安全性」放行 App）直接向钥匙包校验密码，不经过 PAM：发空回车只会被判
             // "密码错误"并累计失败次数，预授权也永远等不到请求。所以按「使用密码…」后注入登录密码并提交。
@@ -1072,6 +1118,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return nil
+    }
+
+    // MARK: - Sign in with Apple password page
+
+    /// 「使用密码…」已按下、正在等密码框时为 true：期间的触摸不再按键或填写。只在主线程读写。
+    private var signInWithAppleInFlight = false
+
+    /// 每 100ms 查一次 sheet 的下一页，最多 4 秒：「Sign In」之后出现 Apple Watch 页就按「使用密码…」（只按一次），
+    /// 出现密码页就填入并提交；超时或页面消失则放弃，不输入任何东西。
+    @MainActor
+    private func awaitSignInWithApplePasswordField(attempt: Int, usePasswordPressed: Bool) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self else { return }
+            var pressed = usePasswordPressed
+            switch AuthContextDetector().signInWithApplePage() {
+            case .password(let item, let field, let container)?:
+                self.signInWithAppleInFlight = false
+                LogManager.shared.log("[inject] Sign in with Apple password page ready (+\((attempt + 1) * 100)ms)")
+                self.injectAutomationSecret(item: item, field: field, sheet: container)
+                return
+            case .usePassword(_, let button)? where !pressed:
+                let err = AXUIElementPerformAction(button, kAXPressAction as CFString)
+                LogManager.shared.log("[inject] Sign in with Apple → press 'Use Password…' (+\((attempt + 1) * 100)ms, AXError=\(err.rawValue))")
+                pressed = true
+            default:
+                break
+            }
+            if attempt < 39 {
+                self.awaitSignInWithApplePasswordField(attempt: attempt + 1, usePasswordPressed: pressed)
+            } else {
+                self.signInWithAppleInFlight = false
+                LogManager.shared.log("[inject] Sign in with Apple password page did not appear, skip")
+            }
+        }
     }
 
     // MARK: - SecurityAgent standalone Touch ID window
