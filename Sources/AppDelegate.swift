@@ -344,6 +344,52 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 LogManager.shared.log("[inject/detect] no match front=\(frontBundle) owner=\(focusedOwner) focusedSubrole=\(focusedSubrole) +\(detectMs)ms")
             }
 
+            // 「通过 Apple 登录」sheet 的 Apple Watch / 密码页（没有 Touch ID 时出现）：按「使用密码…」，
+            // 等密码框出现后经 Passwords 条目填入 Mac 登录密码（见 AuthContextDetector.signInWithApplePage）。
+            if case .none = injectionContext {
+                if self.signInWithAppleInFlight {
+                    LogManager.shared.log("[inject] Sign in with Apple: already in progress, ignore touch")
+                    return
+                }
+                switch AuthContextDetector().signInWithApplePage() {
+                case .password(let item, let field, let container)?:
+                    if self.injectAutomationSecret(item: item, field: field, sheet: container) {
+                        LogManager.shared.log("[inject] Sign in with Apple password page → filled (\(item.name))")
+                        return
+                    }
+                    LogManager.shared.log("[inject] Sign in with Apple password page, item \(item.name) has no stored password")
+                    return
+                case .signIn(let item, let button)?:
+                    guard ImmurokSecurity.shared.loadSecret(service: item.secretService) != nil else {
+                        LogManager.shared.log("[inject] Sign in with Apple, item \(item.name) has no stored password → skip")
+                        return
+                    }
+                    self.lastAuthFlowAt = Date()
+                    let err = AXUIElementPerformAction(button, kAXPressAction as CFString)
+                    LogManager.shared.log("[inject] Sign in with Apple → press 'Sign In' (AXError=\(err.rawValue))")
+                    if err == .success {
+                        self.signInWithAppleInFlight = true
+                        self.awaitSignInWithApplePasswordField(attempt: 0, usePasswordPressed: false)
+                    }
+                    return
+                case .usePassword(let item, let button)?:
+                    guard ImmurokSecurity.shared.loadSecret(service: item.secretService) != nil else {
+                        LogManager.shared.log("[inject] Sign in with Apple, item \(item.name) has no stored password → skip")
+                        return
+                    }
+                    self.lastAuthFlowAt = Date()
+                    let err = AXUIElementPerformAction(button, kAXPressAction as CFString)
+                    LogManager.shared.log("[inject] Sign in with Apple → press 'Use Password…' (AXError=\(err.rawValue))")
+                    if err == .success {
+                        self.signInWithAppleInFlight = true
+                        self.awaitSignInWithApplePasswordField(attempt: 0, usePasswordPressed: true)
+                    }
+                    return
+                case nil:
+                    break
+                }
+            }
+
             // Touch ID auto-fill（Automation 内置条目）：LocalAuthentication 认证框（coreautha，如 Chrome
             // 填充密码、「隐私与安全性」放行 App）直接向钥匙包校验密码，不经过 PAM：发空回车只会被判
             // "密码错误"并累计失败次数，预授权也永远等不到请求。所以按「使用密码…」后注入登录密码并提交。
@@ -418,6 +464,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.pamSocketServer?.setPreAuthorization(duration: 3.0, services: ["authorization"])
                     self.sendEnterKey()  // 提交空密码 → 触发 PAM
                 }
+            } else if let page = self.findSecurityAgentTouchIDPage() {
+                // SecurityAgent 独立窗口的 Touch ID 页（Installer「正在尝试安装新软件」等授权请求）。
+                // 走 PAM `authorization`，与上面的 sheet 路径相同：按「使用密码…」→ 等密码页 → 预授权 → 提交空密码。
+                LogManager.shared.log("Auth window [SecurityAgent] \(page.texts.joined(separator: " | "))")
+                self.lastAuthFlowAt = Date()
+                let err = AXUIElementPerformAction(page.usePasswordButton, kAXPressAction as CFString)
+                LogManager.shared.log("→ Click 'Use Password...' (AXError=\(err.rawValue))")
+                if err == .success { self.awaitSecurityAgentPasswordPage(page.window, attempt: 0) }
             } else {
                 // No identified auth context — do NOT pre-authorize.
                 // Previously set a 10s any-service window here, which was the
@@ -1064,6 +1118,153 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return nil
+    }
+
+    // MARK: - Sign in with Apple password page
+
+    /// 「使用密码…」已按下、正在等密码框时为 true：期间的触摸不再按键或填写。只在主线程读写。
+    private var signInWithAppleInFlight = false
+
+    /// 每 100ms 查一次 sheet 的下一页，最多 4 秒：「Sign In」之后出现 Apple Watch 页就按「使用密码…」（只按一次），
+    /// 出现密码页就填入并提交；超时或页面消失则放弃，不输入任何东西。
+    @MainActor
+    private func awaitSignInWithApplePasswordField(attempt: Int, usePasswordPressed: Bool) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self else { return }
+            var pressed = usePasswordPressed
+            switch AuthContextDetector().signInWithApplePage() {
+            case .password(let item, let field, let container)?:
+                self.signInWithAppleInFlight = false
+                LogManager.shared.log("[inject] Sign in with Apple password page ready (+\((attempt + 1) * 100)ms)")
+                self.injectAutomationSecret(item: item, field: field, sheet: container)
+                return
+            case .usePassword(_, let button)? where !pressed:
+                let err = AXUIElementPerformAction(button, kAXPressAction as CFString)
+                LogManager.shared.log("[inject] Sign in with Apple → press 'Use Password…' (+\((attempt + 1) * 100)ms, AXError=\(err.rawValue))")
+                pressed = true
+            default:
+                break
+            }
+            if attempt < 39 {
+                self.awaitSignInWithApplePasswordField(attempt: attempt + 1, usePasswordPressed: pressed)
+            } else {
+                self.signInWithAppleInFlight = false
+                LogManager.shared.log("[inject] Sign in with Apple password page did not appear, skip")
+            }
+        }
+    }
+
+    // MARK: - SecurityAgent standalone Touch ID window
+
+    /// SecurityAgent 页面的扁平内容（窗口 > AXGroup(AXHostingView) > 文字/图标/输入框/按钮）。
+    private struct SecurityAgentPage {
+        var texts: [String] = []
+        var buttons: [AXUIElement] = []
+        var textFields = 0
+        var secureFields = 0
+        var images = 0
+    }
+
+    private func securityAgentPage(_ window: AXUIElement) -> SecurityAgentPage {
+        var page = SecurityAgentPage()
+        let windowControls: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXFullScreenButton", "AXZoomButton"]
+        func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+            var ref: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, name as CFString, &ref)
+            return ref
+        }
+        func collect(_ el: AXUIElement, depth: Int) {
+            guard depth <= 3, let kids = attr(el, kAXChildrenAttribute) as? [AXUIElement] else { return }
+            for kid in kids {
+                let subrole = attr(kid, kAXSubroleAttribute) as? String ?? ""
+                switch attr(kid, kAXRoleAttribute) as? String ?? "" {
+                case "AXStaticText":
+                    if let text = attr(kid, kAXValueAttribute) as? String, !text.isEmpty { page.texts.append(text) }
+                case "AXButton":
+                    if !windowControls.contains(subrole) { page.buttons.append(kid) }
+                case "AXTextField":
+                    if subrole == "AXSecureTextField" { page.secureFields += 1 } else { page.textFields += 1 }
+                case "AXImage":
+                    page.images += 1
+                case "AXGroup":
+                    collect(kid, depth: depth + 1)
+                default:
+                    break
+                }
+            }
+        }
+        collect(window, depth: 0)
+        return page
+    }
+
+    private func buttonLabel(_ button: AXUIElement) -> String {
+        for name in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            var ref: CFTypeRef?
+            AXUIElementCopyAttributeValue(button, name as CFString, &ref)
+            if let s = ref as? String, !s.isEmpty { return s }
+        }
+        return ""
+    }
+
+    /// 窗口的取消键（AXCancelButton），用于确认按钮顺序。
+    private func cancelButton(of window: AXUIElement) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXCancelButtonAttribute as CFString, &ref) == .success,
+              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        return (ref as! AXUIElement)
+    }
+
+    /// SecurityAgent 以独立窗口（不是 sheet，也不一定挂在前台 App 上）弹出的 Touch ID 授权页，
+    /// 例如 Installer「正在尝试安装新软件」（system.install.software）。实测结构（macOS 27）：
+    ///   AXWindow > AXGroup(AXHostingView) > AXImage×2、说明文字×2、AXButton「使用密码…」、AXButton「取消」
+    /// 没有 touchid 标识，所以判据是：Apple 平台签名的 SecurityAgent + 无任何输入框 + 有图标 +
+    /// 恰好两个按钮，且第一个以省略号结尾（「使用密码…」，各语言通用）、不是窗口的取消键。
+    /// 这样不会误点「允许/拒绝」这类确认框。
+    @MainActor
+    private func findSecurityAgentTouchIDPage() -> (usePasswordButton: AXUIElement, window: AXUIElement, texts: [String])? {
+        let bundleID = "com.apple.SecurityAgent"
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
+            let pid = app.processIdentifier
+            guard let appEl = AXAppProbe.responsiveApplication(pid: pid, tag: "securityagent-scan") else { continue }
+            var windowsRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+                  let windows = windowsRef as? [AXUIElement] else { continue }
+            for window in windows {
+                let page = securityAgentPage(window)
+                guard page.textFields == 0, page.secureFields == 0, page.images > 0, page.buttons.count == 2 else { continue }
+                let first = page.buttons[0]
+                let label = buttonLabel(first)
+                guard label.hasSuffix("…") || label.hasSuffix("...") else { continue }
+                if let cancel = cancelButton(of: window), CFEqual(cancel, first) { continue }
+                guard InjectionWhitelist.processSatisfies(pid: pid, bundleID: bundleID, signing: .applePlatform) else {
+                    LogManager.shared.log("SecurityAgent window → signature check failed, skip")
+                    return nil
+                }
+                return (first, window, page.texts)
+            }
+        }
+        return nil
+    }
+
+    /// 按下「使用密码…」后等同一窗口换成密码页（用户名 + 密码框 + [确认, 取消]），
+    /// 然后预授权 `authorization` 并用 AX 按确认键提交空密码（实测焦点停在窗口上、
+    /// 窗口也没有 AXDefaultButton，所以不发回车）。最多等约 2 秒。
+    @MainActor
+    private func awaitSecurityAgentPasswordPage(_ window: AXUIElement, attempt: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self else { return }
+            let page = self.securityAgentPage(window)
+            guard page.secureFields == 1, page.buttons.count == 2 else {
+                if attempt < 20 { self.awaitSecurityAgentPasswordPage(window, attempt: attempt + 1) }
+                else { LogManager.shared.log("SecurityAgent password page did not appear, skip") }
+                return
+            }
+            let cancel = self.cancelButton(of: window)
+            let confirm = page.buttons.first { b in cancel.map { !CFEqual($0, b) } ?? true } ?? page.buttons[0]
+            LogManager.shared.log("→ SecurityAgent: pre-auth authorization 3s + press '\(self.buttonLabel(confirm))'")
+            self.pamSocketServer?.setPreAuthorization(duration: 3.0, services: ["authorization"])
+            AXUIElementPerformAction(confirm, kAXPressAction as CFString)
+        }
     }
 
     /// Apple Watch 解锁认证是否正在进行：扫描锁屏(loginwindow)AX 树里是否出现
