@@ -176,6 +176,7 @@ struct DeviceTabView: View {
     @ObservedObject var viewModel: AppViewModel
     @StateObject private var fpViewModel = FingerprintViewModel()
     @StateObject private var dualHostVM = DualHostViewModel()
+    @ObservedObject private var identify = FingerprintIdentifyController.shared
     @State private var isRefreshingBattery = false
     // 连接参数弹窗（点击「已连接」行触发）
     @State private var isReadingConnParams = false
@@ -405,7 +406,8 @@ struct DeviceTabView: View {
                                         },
                                         onRename: { newName in
                                             fpViewModel.setFingerprintName(newName, for: slotIndex)
-                                        }
+                                        },
+                                        isHighlighted: fpViewModel.highlightedSlot == slotIndex
                                     )
                                 }
 
@@ -437,7 +439,8 @@ struct DeviceTabView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(!fpViewModel.isDeviceConnected || fpViewModel.gateController.isPresented)
+                        .disabled(!fpViewModel.isDeviceConnected || fpViewModel.gateController.isPresented
+                                  || identify.isPresented)
                     }
                     .padding(4)
                 }
@@ -458,7 +461,13 @@ struct DeviceTabView: View {
             dualHostVM.refresh()
         }
         .onChange(of: viewModel.isDeviceConnected) { connected in
-            if connected { dualHostVM.refresh() }
+            if connected {
+                dualHostVM.refresh()
+            } else {
+                // No device, nothing to identify — end the session.
+                identify.close()
+                fpViewModel.endIdentify()
+            }
         }
         .onChange(of: viewModel.isPairing) { pairing in
             // 配对一结束设备侧状态全变了：槽位占用、指纹位图、验证结果。
@@ -483,6 +492,18 @@ struct DeviceTabView: View {
         }
         .sheet(isPresented: $viewModel.gateController.isPresented) {
             FingerprintGateSheet(controller: viewModel.gateController)
+        }
+        // 识别模式弹窗（测试指纹）。关闭 = 结束识别、恢复触摸动作、清高亮。
+        .sheet(isPresented: $identify.isPresented, onDismiss: {
+            identify.close()
+            fpViewModel.endIdentify()
+        }) {
+            FingerprintIdentifySheet(controller: identify, viewModel: fpViewModel)
+        }
+        .onDisappear {
+            // Settings tab/window going away ends identify mode too.
+            identify.close()
+            fpViewModel.endIdentify()
         }
     }
 

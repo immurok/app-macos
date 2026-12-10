@@ -279,6 +279,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // Settings「测试指纹」识别模式：只报告是哪个槽，不跑任何触摸动作
+        // （PAM 批准 / 解锁屏幕 / 密码注入 / 自动化）。必须排在 PAM 之前。
+        // onFingerprintMatch is dispatched on the main queue.
+        let consumedByIdentify = MainActor.assumeIsolated {
+            FingerprintIdentifyController.shared.handleMatch(pageId: pageId)
+        }
+        if consumedByIdentify {
+            NSLog("Fingerprint match consumed by identify mode (page_id=%d)", pageId)
+            return
+        }
+
         // Check if there's a pending PAM request
         if pamSocketServer?.hasPendingRequest() == true {
             NSLog("Approving pending PAM request")
@@ -835,6 +846,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard enabled else {
             NSLog("Lock request ignored: feature disabled (immurok.screenLockEnabled=false)")
             Task { @MainActor in LogManager.shared.log("Lock request ignored (feature disabled)") }
+            return
+        }
+        // A held finger during Settings → Test Fingerprint must not lock the
+        // Mac. onLockRequest is dispatched on the main queue.
+        let identifying = MainActor.assumeIsolated {
+            FingerprintIdentifyController.shared.state.suppressesTouchActions
+        }
+        if identifying {
+            NSLog("Lock request ignored: fingerprint identify mode active")
+            Task { @MainActor in LogManager.shared.log("Lock request ignored (identify mode)") }
             return
         }
         if isScreenLocked() {

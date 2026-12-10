@@ -100,6 +100,7 @@
     <li><a href="#uninstall">Uninstall</a></li>
     <li><a href="#f-pair">Feature 1: Device pairing</a></li>
     <li><a href="#f-fp">Feature 2: Fingerprint management</a></li>
+    <li><a href="#f-fp-identify">Feature 2b: Test Fingerprint (identify)</a></li>
     <li><a href="#f-keys">Feature 3: Keys &amp; credentials</a></li>
     <li><a href="#f-unlock">Feature 4: Screen unlock</a></li>
     <li><a href="#f-sudo">Feature 5: sudo auth</a></li>
@@ -273,6 +274,24 @@ defaults delete com.immurok.app 2>/dev/null</code></pre>
     <li>Use "Rename" to change a name; use "Delete" to remove one.</li>
   </ol>
   <div class="expect"><span class="lbl">Expected</span>Enrollment shows live progress (capture count / lift-finger prompts); a new entry appears when done; rename is instant; a deleted fingerprint can no longer unlock/authorize.</div>
+</div>
+
+<div class="feature" id="f-fp-identify">
+  <h3>Feature 2b · Test Fingerprint (identify which finger)</h3>
+  <div class="meta"><span class="tag">0x21 page_id</span><span class="tag">no firmware change</span></div>
+  <p><span class="lbl">Description</span>"Test Fingerprint" on the Device page identifies which saved fingerprint a touch matches, so you can tell which physical finger is which entry before renaming or deleting it. It does not send AUTH_REQUEST (whose success reply carries no slot id); it waits for the device's signed idle-touch match (0x21), whose page_id equals the enroll slot. <strong>While the popup is open, touches do nothing else: no screen unlock, no PAM/sudo approval, no password injection or automation, and a long press does not lock the screen.</strong> The Switch Host finger cannot be identified (the device switches hosts and reboots before reporting).</p>
+  <p><span class="lbl">Steps</span></p>
+  <ol class="steps">
+    <li>Settings → Device → Fingerprint management → click "Test Fingerprint". The popup reads "Touch a saved finger…" with a 30 s countdown.</li>
+    <li>Touch an enrolled finger. The popup shows "Matched: Finger N" (or "Matched: &lt;name&gt; (Finger N)" if renamed), and that fingerprint's tile is highlighted green.</li>
+    <li>Click "Rename", type a name, press Return. The tile's name updates immediately. Press Esc instead to cancel.</li>
+    <li>Touch a different enrolled finger: the message and highlight move to it. Touch an unenrolled finger: the device flashes red and the popup does not change.</li>
+    <li>While the popup is open, hold a finger for ≥1 s: the screen must <strong>not</strong> lock.</li>
+    <li>Click "Done": the highlight clears and touches unlock/authorize normally again.</li>
+    <li>Click "Test Fingerprint" again and touch nothing for 30 s: the popup closes by itself.</li>
+    <li>In the grid, hover a fingerprint name: tooltip "Click to rename" and a text cursor appear; click, then press Esc to cancel without saving.</li>
+  </ol>
+  <div class="expect"><span class="lbl">Expected</span>Each touch identifies the correct slot; no unlock, PAM approval, injection or lock happens while the popup is open; once a finger is identified the popup stays until closed; with no recognized touch it closes after 30 s. Automated: <code>TEST:IDENTIFY_START</code> → touch → <code>TEST:STATE</code> shows <code>"identify":{"active":true,"slot":N}</code> → <code>TEST:IDENTIFY_STOP</code> → <code>"active":false</code>.</div>
 </div>
 
 <div class="feature" id="f-keys">

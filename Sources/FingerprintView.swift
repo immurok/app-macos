@@ -161,16 +161,32 @@ struct FingerprintIconView: View {
     /// nil = 名字不可编辑（主机切换指纹用固定名，改名会抹掉它的特殊身份，
     /// 用户会忘记这根手指不能解锁）。
     let onRename: ((String) -> Void)?
+    /// Highlighted by an identify-mode match ("this is the finger you touched").
+    var isHighlighted: Bool = false
     @State private var isHovering = false
     @State private var isEditing = false
     @State private var editText = ""
+    @State private var isNameHovering = false
+
+    private func releaseNameCursor() {
+        if isNameHovering {
+            NSCursor.pop()
+            isNameHovering = false
+        }
+    }
 
     var body: some View {
         VStack(spacing: 8) {
             ZStack {
                 Circle()
-                    .fill(Color(NSColor.controlBackgroundColor))
+                    .fill(isHighlighted ? Color.green.opacity(0.18) : Color(NSColor.controlBackgroundColor))
                     .frame(width: 64, height: 64)
+
+                if isHighlighted {
+                    Circle()
+                        .strokeBorder(Color.green, lineWidth: 3)
+                        .frame(width: 64, height: 64)
+                }
 
                 Image(systemName: "touchid")
                     .font(.system(size: 32))
@@ -204,15 +220,30 @@ struct FingerprintIconView: View {
                 .font(.caption)
                 .multilineTextAlignment(.center)
                 .frame(width: 80)
+                .onExitCommand { isEditing = false }   // Esc cancels without saving
+            } else if onRename != nil {
+                Text(name)
+                    .font(.caption)
+                    .foregroundColor(isHighlighted ? .primary : .secondary)
+                    .fontWeight(isHighlighted ? .semibold : .regular)
+                    .help("fingerprint.rename.help".localized)
+                    .onHover { hovering in
+                        guard hovering != isNameHovering else { return }
+                        isNameHovering = hovering
+                        if hovering { NSCursor.iBeam.push() } else { NSCursor.pop() }
+                    }
+                    // The label is swapped out on tap / list refresh — balance
+                    // the cursor push so the I-beam doesn't stick.
+                    .onDisappear { releaseNameCursor() }
+                    .onTapGesture {
+                        releaseNameCursor()
+                        editText = name
+                        isEditing = true
+                    }
             } else {
                 Text(name)
                     .font(.caption)
                     .foregroundColor(.secondary)
-                    .onTapGesture {
-                        guard onRename != nil else { return }
-                        editText = name
-                        isEditing = true
-                    }
             }
         }
     }
@@ -481,7 +512,7 @@ class FingerprintViewModel: ObservableObject {
     private static let dualHostMinFirmware = FirmwareVersion("1.6.4")!
 
     /// 专用切换指纹的槽位（固件 FP_SWITCH_SLOT）
-    static let switchSlotIndex = 5
+    nonisolated static let switchSlotIndex = 5
 
     /// 设备是否支持双主机切换槽。
     ///
@@ -519,7 +550,7 @@ class FingerprintViewModel: ObservableObject {
     // 才能拿到切换功能。
 
     /// 认证指纹的槽位上限（不含切换槽）
-    static let authSlotMax = 5
+    nonisolated static let authSlotMax = 5
 
     /// 已录入的认证指纹槽位
     var authSlots: [Int] {
@@ -565,6 +596,12 @@ class FingerprintViewModel: ObservableObject {
         }
         if let custom = fingerprintNames[slot] { return custom }
         return "fingerprint.finger".localized(slot + 1)
+    }
+
+    /// True when the user gave this slot its own name (switch slot never counts).
+    func hasCustomFingerprintName(for slot: Int) -> Bool {
+        if slot == Self.switchSlotIndex && supportsSwitchSlot { return false }
+        return fingerprintNames[slot] != nil
     }
 
     func setFingerprintName(_ name: String, for slot: Int) {
@@ -962,20 +999,33 @@ class FingerprintViewModel: ObservableObject {
         bleManager.cancelEnrollment()
     }
 
+    /// Tile currently highlighted by an identify-mode match (nil = none).
+    @Published var highlightedSlot: Int?
+
+    /// 「测试指纹」= 识别模式：等设备空闲时的 0x21 匹配通知，告诉用户是哪个
+    /// 已存指纹，不触发任何解锁 / 注入 / 锁屏动作。见 FingerprintIdentify.swift。
+    ///
+    /// Identify mode: report which saved fingerprint a touch matches instead
+    /// of running an AUTH_REQUEST (whose success reply carries no slot id).
     func testFingerprint() {
-        guard bleManager.deviceState.isConnected, !gateController.isPresented else { return }
+        let identify = FingerprintIdentifyController.shared
+        guard bleManager.deviceState.isConnected, !gateController.isPresented, !identify.isActive else { return }
 
-        gateController.present(title: "fingerprint.test".localized)
-
-        bleManager.requestUnlock(timeout: 30.0) { [weak self] success in
-            Task { @MainActor in
-                if success {
-                    self?.gateController.reportSuccess()
-                } else {
-                    self?.gateController.reportFailed()
-                }
+        identify.onIdentified = { [weak self] slot in
+            guard let self = self else { return }
+            self.highlightedSlot = slot
+            // The device knows a fingerprint the cached list doesn't —
+            // reload so the highlighted tile actually exists.
+            if self.fingerprintBitmap & (1 << slot) == 0 {
+                self.refresh(forceRefresh: true)
             }
         }
+        identify.start()
+    }
+
+    /// Called when the identify popup goes away.
+    func endIdentify() {
+        highlightedSlot = nil
     }
 
     private func showAlert(title: String, message: String) {
