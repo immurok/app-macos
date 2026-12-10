@@ -439,6 +439,22 @@ class BLEManager: NSObject {
         }
     }
 
+    /// 名字以 `namePrefix` 开头的电源断言里最新的创建时间（IOPMCopyAssertionsByProcess）。
+    private static func newestAssertionStart(namePrefix: String) -> Date? {
+        var ref: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&ref) == kIOReturnSuccess,
+              let byPID = ref?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return nil }
+        var newest: Date?
+        for list in byPID.values {
+            for assertion in list {
+                guard let name = assertion[kIOPMAssertionNameKey as String] as? String, name.hasPrefix(namePrefix),
+                      let start = assertion["AssertStartWhen"] as? Date else { continue }
+                if newest.map({ start > $0 }) ?? true { newest = start }
+            }
+        }
+        return newest
+    }
+
     /// IOPMrootDomain 的 "Wake Type"：最近一次唤醒的类型。
     private static func lastWakeType() -> String? {
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("IOPMrootDomain"))
@@ -461,18 +477,33 @@ class BLEManager: NSObject {
         sleepDisconnectAt = nil
         let sinceDisconnect = CFAbsoluteTimeGetCurrent() - at
         guard sinceDisconnect >= 0, sinceDisconnect <= Self.spuriousWakeWindow else { return nil }
-        // 系统睡眠后的唤醒：只认"由 UserActivity 断言升为 FullWake"——即 DarkWake 里 HID 键盘重连、
-        // bluetoothd 声明 UserIsActive 的情形（实测 macOS 27）。开盖、按键、电源键等真唤醒是别的类型，
+        let disconnectDate = Date(timeIntervalSinceReferenceDate: at)
+        // 断连之后有真实键鼠输入：WindowServer 为每次 HID 输入声明 UserIsActive
+        //「iohideventsystem.queue.tickle …」（实测 macOS 27），蓝牙重连不会产生它。
+        if let tickle = Self.newestAssertionStart(namePrefix: "com.apple.iohideventsystem.queue.tickle"),
+           tickle >= disconnectDate {
+            let msg = String(format: "Screen wake %.1fs after sleep-time disconnect, HID input at wake → real wake", sinceDisconnect)
+            Task { @MainActor in LogManager.shared.log(msg) }
+            return nil
+        }
+        // 系统睡眠后的唤醒：DarkWake 里 HID 键盘重连、bluetoothd 声明 UserIsActive
+        //「Bluetooth LE HID Activity」把它升为 FullWake。实测 macOS 27 记成的 Wake Type 有两种：
+        // "UserActivity Assertion"（12-02）和 "HID Activity"（12-06）。后者也是真按键唤醒的类型，
+        // 所以还要求 bluetoothd 的这个断言是在断连之后新建的。开盖、电源键等是别的类型，
         // 这样合盖后 10 秒内再打开不会被误关屏。
         var wakeNote = ""
         if sleepDisconnectBySystemSleep {
             let wakeType = Self.lastWakeType() ?? "nil"
-            guard wakeType == "UserActivity Assertion" else {
-                let msg = String(format: "Screen wake %.1fs after system sleep, wake type %@ → real wake", sinceDisconnect, wakeType)
+            let btActivity = Self.newestAssertionStart(namePrefix: "Bluetooth LE HID Activity")
+            let btFresh = btActivity.map { $0 >= disconnectDate } ?? false
+            let accepted = wakeType == "UserActivity Assertion" || (wakeType == "HID Activity" && btFresh)
+            guard accepted else {
+                let msg = String(format: "Screen wake %.1fs after system sleep, wake type %@, BT HID activity %@ → real wake",
+                                 sinceDisconnect, wakeType, btFresh ? "new" : "none")
                 Task { @MainActor in LogManager.shared.log(msg) }
                 return nil
             }
-            wakeNote = ", system sleep, wake type \(wakeType)"
+            wakeNote = ", system sleep, wake type \(wakeType)" + (btFresh ? ", BT HID activity" : "")
         }
         let inputIdle = CGEventSource.secondsSinceLastEventType(
             .combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
