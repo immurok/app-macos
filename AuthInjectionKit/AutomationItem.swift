@@ -74,6 +74,26 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
 
     public func matches(bundleID: String) -> Bool { bundleIDs.contains(bundleID) }
 
+    /// Resolves host browser `(bundleID, SigningRequirement)` pairs for `.browserExtension` items.
+    /// Respects explicit custom Developer ID signing on user-captured browsers (e.g. Crest) while
+    /// preserving built-in Team IDs for default Chromium browsers whose signing field is `.applePlatform`.
+    public func resolvedBrowserExtensionTargets(
+        defaultBrowsers: [String: String]
+    ) -> [(bundleID: String, signing: SigningRequirement)] {
+        guard !bundleIDs.isEmpty else {
+            return defaultBrowsers.map { ($0.key, .developerID(teamID: $0.value)) }
+        }
+        return bundleIDs.compactMap { bundle in
+            if case .developerID = signing {
+                return (bundle, signing)
+            }
+            if let teamID = defaultBrowsers[bundle] {
+                return (bundle, .developerID(teamID: teamID))
+            }
+            return nil
+        }
+    }
+
     /// bundleIDs 非空且每个都能通过身份校验（防 requirement 串注入）。
     public var isValid: Bool {
         guard !bundleIDs.isEmpty else { return false }

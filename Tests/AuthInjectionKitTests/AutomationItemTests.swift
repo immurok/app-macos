@@ -134,4 +134,36 @@ final class AutomationItemTests: XCTestCase {
         XCTAssertNil(refreshed.first { $0.builtinKey == "sysauth" })
         XCTAssertEqual(refreshed.count, AutomationItem.builtinDefaults().count)
     }
+
+    func testResolvedBrowserExtensionTargetsUsesCustomSigningAndDefaultBrowsers() {
+        let defaults = [
+            "com.google.Chrome": "EQHXZ8M8AV",
+            "com.brave.Browser": "KL8N8XSYF4",
+        ]
+        let crestItem = AutomationItem(
+            id: UUID(),
+            name: "1Password (Crest)",
+            enabled: true,
+            builtinKey: nil,
+            targetKind: .browserExtension,
+            bundleIDs: ["com.pauldavis.crest"],
+            signing: .developerID(teamID: "3U2R97HLXF"),
+            extensionOrigin: "chrome-extension://aeblfdkhhhdcdjpifhhbdiojplfjncoa/",
+            urlFragment: "/popup/index.html",
+            fieldAXIdentifier: nil,
+            submitStrategy: .rightArrow
+        )
+        let customTargets = crestItem.resolvedBrowserExtensionTargets(defaultBrowsers: defaults)
+        XCTAssertEqual(customTargets.count, 1)
+        XCTAssertEqual(customTargets[0].bundleID, "com.pauldavis.crest")
+        XCTAssertEqual(customTargets[0].signing, .developerID(teamID: "3U2R97HLXF"))
+
+        let bitwarden = AutomationItem.builtinDefaults().first { $0.builtinKey == "bitwarden" }!
+        let bwTargets = bitwarden.resolvedBrowserExtensionTargets(defaultBrowsers: defaults)
+        XCTAssertEqual(bwTargets.map(\.bundleID), ["com.google.Chrome", "com.brave.Browser"])
+        XCTAssertEqual(bwTargets.map(\.signing), [
+            .developerID(teamID: "EQHXZ8M8AV"),
+            .developerID(teamID: "KL8N8XSYF4"),
+        ])
+    }
 }
