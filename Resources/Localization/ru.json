@@ -495,6 +495,7 @@
   "automation.selectApp": "Выбрать App",
   "automation.submitStrategy": "Способ отправки",
   "automation.strategy.generic": "Обычный (кнопка по умолчанию/Enter)",
+  "automation.strategy.noAction": "Без действия (только ввод пароля)",
   "automation.strategy.rightArrow": "Стрелка справа (стиль 1Password)",
   "automation.strategy.belowButton": "Кнопка снизу (стиль Bitwarden)",
   "automation.strategy.appStoreWizard": "Мастер App Store",

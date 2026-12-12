@@ -4,6 +4,7 @@ public enum TargetKind: String, Codable { case app, browserExtension }
 
 public enum SubmitStrategy: String, Codable {
     case generic        // Apple 原生框：AXDefaultButton / 几何主按钮 / Return
+    case noAction       // 仅填充密码，不自动提交或按回车（如钥匙串访问按需选「允许」/「始终允许」）
     case rightArrow     // 1Password：密码框右侧同行箭头，合成鼠标点击
     case belowButton    // Bitwarden：密码框正下方整宽按钮，合成鼠标点击
     case appStoreWizard // App Store：Install→等密码页→注入→提交

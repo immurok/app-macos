@@ -468,6 +468,7 @@
   "automation.selectApp": "Select App",
   "automation.submitStrategy": "Submit method",
   "automation.strategy.generic": "Generic (default button/Return)",
+  "automation.strategy.noAction": "No action (fill password only)",
   "automation.strategy.rightArrow": "Right arrow (1Password style)",
   "automation.strategy.belowButton": "Button below (Bitwarden style)",
   "automation.strategy.appStoreWizard": "App Store wizard",

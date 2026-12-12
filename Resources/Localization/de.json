@@ -495,6 +495,7 @@
   "automation.selectApp": "App auswählen",
   "automation.submitStrategy": "Absendemethode",
   "automation.strategy.generic": "Allgemein (Standardtaste/Eingabetaste)",
+  "automation.strategy.noAction": "Keine Aktion (nur Passwort ausfüllen)",
   "automation.strategy.rightArrow": "Pfeil rechts (wie 1Password)",
   "automation.strategy.belowButton": "Schaltfläche darunter (wie Bitwarden)",
   "automation.strategy.appStoreWizard": "App-Store-Assistent",

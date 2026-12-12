@@ -166,4 +166,25 @@ final class AutomationItemTests: XCTestCase {
             .developerID(teamID: "KL8N8XSYF4"),
         ])
     }
+
+    func testNoActionSubmitStrategyRoundTripsAsCamelCaseJSON() throws {
+        let item = AutomationItem(
+            id: UUID(),
+            name: "Keychain Access",
+            enabled: true,
+            builtinKey: nil,
+            targetKind: .app,
+            bundleIDs: ["com.apple.SecurityAgent"],
+            signing: .applePlatform,
+            extensionOrigin: nil,
+            urlFragment: nil,
+            fieldAXIdentifier: nil,
+            submitStrategy: .noAction
+        )
+        let data = try JSONEncoder().encode(item)
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertTrue(json.contains("\"submitStrategy\":\"noAction\""), "Unexpected JSON: \(json)")
+        let decoded = try JSONDecoder().decode(AutomationItem.self, from: data)
+        XCTAssertEqual(decoded.submitStrategy, .noAction)
+    }
 }

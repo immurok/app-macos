@@ -61,7 +61,7 @@ struct AuthContextDetector {
         for item in appItems where item.submitStrategy != .appStoreWizard {
             for bundleID in item.bundleIDs where !Self.webBrowserBundles.contains(bundleID) {
                 for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
-                    if item.submitStrategy == .generic && !app.isActive { continue }
+                    if (item.submitStrategy == .generic || item.submitStrategy == .noAction) && !app.isActive { continue }
                     guard InjectionWhitelist.passesSigning(for: item, pid: app.processIdentifier, bundleID: bundleID) else { continue }
                     guard let appEl = AXAppProbe.responsiveApplication(pid: app.processIdentifier, tag: "app-scan \(bundleID)") else { continue }
                     if let hit = soleSecureFieldWithWindow(under: appEl) {
