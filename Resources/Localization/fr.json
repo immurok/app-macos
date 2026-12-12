@@ -495,6 +495,7 @@
   "automation.selectApp": "Choisir l'App",
   "automation.submitStrategy": "Méthode de validation",
   "automation.strategy.generic": "Générique (bouton par défaut/Entrée)",
+  "automation.strategy.noAction": "Aucune action (saisir le mot de passe uniquement)",
   "automation.strategy.rightArrow": "Flèche droite (style 1Password)",
   "automation.strategy.belowButton": "Bouton en dessous (style Bitwarden)",
   "automation.strategy.appStoreWizard": "Assistant App Store",

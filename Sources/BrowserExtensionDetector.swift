@@ -20,15 +20,33 @@ struct BrowserExtensionDetector {
         "company.thebrowser.Browser": "S6N382Y83G",   // The Browser Company（Arc）
     ]
 
+    func detect(for item: AutomationItem) -> (field: AXUIElement, container: AXUIElement, browserBundle: String)? {
+        guard let origin = item.extensionOrigin, !origin.isEmpty,
+              let urlFragment = item.urlFragment, !urlFragment.isEmpty else {
+            return nil
+        }
+        let targets = item.resolvedBrowserExtensionTargets(defaultBrowsers: Self.browsers)
+        return detectTargets(targets, origin: origin, urlFragment: urlFragment)
+    }
+
     /// 命中则返回 (密码框, 容器 WebArea, 浏览器 bundle id)。
     /// - origin: 扩展来源前缀，如 `chrome-extension://nngceckbapebfimnlniiiahkandclblb/`
     /// - urlFragment: 解锁路由片段，如 `#/lock`（排除加/改条目路由）
     func detect(origin: String, urlFragment: String) -> (field: AXUIElement, container: AXUIElement, browserBundle: String)? {
-        for (bundle, teamID) in Self.browsers {
+        let targets = Self.browsers.map { ($0.key, SigningRequirement.developerID(teamID: $0.value)) }
+        return detectTargets(targets, origin: origin, urlFragment: urlFragment)
+    }
+
+    private func detectTargets(
+        _ targets: [(bundleID: String, signing: SigningRequirement)],
+        origin: String,
+        urlFragment: String
+    ) -> (field: AXUIElement, container: AXUIElement, browserBundle: String)? {
+        for (bundle, signing) in targets {
             // 同一 bundle id 可能有多个进程实例；逐个校验签名（冒充进程排前面时真浏览器不漏检）。
             for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundle) {
                 guard InjectionWhitelist.processSatisfies(pid: app.processIdentifier, bundleID: bundle,
-                                                          signing: .developerID(teamID: teamID)) else { continue }
+                                                          signing: signing) else { continue }
                 // 浏览器弹出系统授权框时 UI 线程同步阻塞、AX 不回话，先探测再遍历（见 AXAppProbe）。
                 guard let appEl = AXAppProbe.responsiveApplication(pid: app.processIdentifier, tag: "ext-scan \(bundle)") else { continue }
                 if let hit = soleSecureFieldInWebArea(appEl, origin: origin, urlFragment: urlFragment) {
