@@ -50,6 +50,9 @@ enum ImmurokCommand: UInt8 {
     case enrollCancel = 0x11
     case deleteFP = 0x12
     case fpList = 0x13
+    // 指纹诊断模式（固件 1.9.5+）。载荷 [on]，开着时设备用 0x24 通知上报每次
+    // 触摸的结局，且不发 0x21（不解锁）。60 秒自动失效，需要续期。
+    case fpDiag = 0x14
     case fpMatchAck = 0x22
     case pairInit = 0x30
     case pairConfirm = 0x31
@@ -73,6 +76,33 @@ enum ImmurokCommand: UInt8 {
     case keyGenerate = 0x67
     case keyResult = 0x68
     case keyOTPGet = 0x69
+}
+
+/// 诊断模式下设备上报的一次触摸结局：[0x24][code][ack][slot][score:2 LE][ms:2 LE]
+struct FingerprintDiagEvent {
+    enum Outcome: UInt8 {
+        case match = 0        // 命中且分数过线
+        case belowFloor = 1   // 模组说命中，但分数低于固件门槛
+        case noMatch = 2      // 模组搜索未命中
+        case noImage = 3      // 超时没搜成；ack 是最后一次提特征失败的确认码
+        case noFinger = 4     // 上电后没看到手指（一碰即走）
+    }
+    let outcome: Outcome
+    let ack: UInt8
+    let slot: Int
+    let score: Int
+    let elapsedMs: Int
+
+    init?(_ data: Data) {
+        guard data.count == 8, data[data.startIndex] == 0x24,
+              let outcome = Outcome(rawValue: data[data.startIndex + 1]) else { return nil }
+        let b = [UInt8](data)
+        self.outcome = outcome
+        ack = b[2]
+        slot = Int(b[3])
+        score = Int(b[4]) | (Int(b[5]) << 8)
+        elapsedMs = Int(b[6]) | (Int(b[7]) << 8)
+    }
 }
 
 // Key categories matching firmware KEYSTORE_CAT_*
@@ -206,6 +236,11 @@ class BLEManager: NSObject {
     /// Long-press lock-screen request from device (held >= 2s on touch sensor).
     /// Fires regardless of FP match outcome — AppDelegate gates on screen state.
     var onLockRequest: (() -> Void)?
+    /// 指纹调试页开着时为 true。此时 0x24 诊断通知交给 onFingerprintDiag，
+    /// 0x23 长按改交给 onDiagLongPress（只显示，不锁屏）。只在 BLE 队列上读写。
+    private var fpDiagActive = false
+    var onFingerprintDiag: ((FingerprintDiagEvent) -> Void)?
+    var onDiagLongPress: (() -> Void)?
     /// PAIR_INIT accepted: user must press the device button within 30s to confirm.
     var onPairWaitButton: (() -> Void)?
     /// 登记第二台主机时，设备确认指纹已通过、开始等按键。引导框据此点亮
@@ -533,6 +568,24 @@ class BLEManager: NSObject {
             // device — otherwise the device keeps blinking / waiting for
             // fingerprint and the user sees no effect from clicking cancel.
             self.releaseAuthHold()
+        }
+    }
+
+    /// 开关设备的指纹诊断模式。开着的时候要每 20 秒左右重发一次续期
+    ///（设备侧 60 秒自动失效，App 崩溃也不会把触摸解锁永久关掉）。
+    /// completion 在主线程回调：设备接受了返回 true；旧固件不认这条命令返回 false。
+    func setFingerprintDiag(_ on: Bool, completion: ((Bool) -> Void)? = nil) {
+        guard deviceState.isConnected else {
+            queue.async { [weak self] in if !on { self?.fpDiagActive = false } }
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        // 关的时候先停收，开的时候等设备确认再收。
+        if !on { queue.async { [weak self] in self?.fpDiagActive = false } }
+        sendCommand(.fpDiag, payload: [on ? 1 : 0]) { [weak self] response in
+            let ok = response?.first == ImmurokStatus.ok.rawValue && response?.count == 1
+            if on { self?.fpDiagActive = ok }
+            DispatchQueue.main.async { completion?(ok) }
         }
     }
 
@@ -2047,6 +2100,8 @@ extension BLEManager: CBCentralManagerDelegate {
         // OTAEngine.push 卡死，调用方（TestHooks handleOta）的 600s 阻塞等待
         // 也跟着永久占用 DeviceActivityCoordinator 的 .auth 令牌。
         otaWriteReadyCallback?(false)
+        // 设备断连即退出诊断模式；调试页的续期定时器会在重连后重新打开。
+        fpDiagActive = false
         otaWriteReadyCallback = nil
         // 断链后 didReadRSSI 不会再来，把在等的回调以 nil 收尾
         let pendingRSSI = rssiCompletions
@@ -2446,6 +2501,26 @@ extension BLEManager: CBPeripheralDelegate {
         // Long-press lock-screen request from device (no payload, single byte).
         // Independent of any preceding 0x21 — AppDelegate decides whether to
         // ignore (screen already locked) or execute (screen unlocked).
+        // 指纹诊断上报。只在调试页开着时认，免得和别的应答撞格式。
+        if fpDiagActive, let event = FingerprintDiagEvent(data) {
+            Task { @MainActor in
+                LogManager.shared.log("FP diag: outcome=\(event.outcome.rawValue) ack=0x\(String(format: "%02x", event.ack)) "
+                                      + "slot=\(event.slot) score=\(event.score) ms=\(event.elapsedMs)")
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.onFingerprintDiag?(event)
+            }
+            return
+        }
+
+        if data[0] == 0x23 && data.count == 1 && fpDiagActive {
+            Task { @MainActor in LogManager.shared.log("FP diag: long press (lock suppressed)") }
+            DispatchQueue.main.async { [weak self] in
+                self?.onDiagLongPress?()
+            }
+            return
+        }
+
         if data[0] == 0x23 && data.count == 1 {
             NSLog("BLEManager: Lock request (long-press) received")
             Task { @MainActor in LogManager.shared.log("Lock request received (long press)") }

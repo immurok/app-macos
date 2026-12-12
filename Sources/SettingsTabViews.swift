@@ -181,6 +181,7 @@ struct DeviceTabView: View {
     @State private var isReadingConnParams = false
     @State private var showingConnParams = false
     @State private var connParamsMessage = ""
+    @State private var showingFingerprintDiag = false
 
     // MARK: - 本机绑定状态（第二层）
 
@@ -426,18 +427,30 @@ struct DeviceTabView: View {
 
                         Divider()
 
-                        // Test button
-                        Button(action: {
-                            fpViewModel.testFingerprint()
-                        }) {
-                            HStack {
-                                Image(systemName: "checkmark.shield")
-                                Text("fingerprint.test".localized)
+                        // Test button，右侧是设备指示灯的颜色说明
+                        HStack(spacing: 12) {
+                            Button(action: {
+                                // 固件 1.9.5+ 打开调试页（成功率、槽位、得分）；
+                                // 旧固件没有诊断上报，退回原来的单次验证。
+                                if fpViewModel.supportsFingerprintDiag {
+                                    showingFingerprintDiag = true
+                                } else {
+                                    fpViewModel.testFingerprint()
+                                }
+                            }) {
+                                HStack {
+                                    Image(systemName: "checkmark.shield")
+                                    Text("fingerprint.test".localized)
+                                }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!fpViewModel.isDeviceConnected || fpViewModel.gateController.isPresented)
+
+                            Spacer(minLength: 0)
+
+                            LEDLegendView()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(!fpViewModel.isDeviceConnected || fpViewModel.gateController.isPresented)
                     }
                     .padding(4)
                 }
@@ -477,6 +490,9 @@ struct DeviceTabView: View {
         }
         .sheet(isPresented: $fpViewModel.isEnrolling) {
             EnrollmentSheet(viewModel: fpViewModel)
+        }
+        .sheet(isPresented: $showingFingerprintDiag) {
+            FingerprintDiagSheet(slotName: { fpViewModel.fingerprintName(for: $0) })
         }
         .sheet(isPresented: $fpViewModel.gateController.isPresented) {
             FingerprintGateSheet(controller: fpViewModel.gateController)

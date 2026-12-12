@@ -509,6 +509,13 @@ class FingerprintViewModel: ObservableObject {
         }
     }
 
+    /// 设备是否支持指纹诊断模式（调试页）。只在点按钮时读，不需要 @Published。
+    var supportsFingerprintDiag: Bool {
+        guard let raw = bleManager.firmwareVersion else { return false }
+        let core = raw.split(separator: ".").prefix(3).joined(separator: ".")
+        return FirmwareVersion(core).map { $0 >= FingerprintDiagViewModel.minFirmware } ?? false
+    }
+
     /// 用户可见的指纹槽总数（含切换槽）
     var maxSlots: Int { supportsSwitchSlot ? 6 : 5 }
 
