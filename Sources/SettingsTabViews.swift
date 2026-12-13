@@ -451,6 +451,24 @@ struct DeviceTabView: View {
 
                             LEDLegendView()
                         }
+
+                        // 「提高识别度」（固件 1.9.6+）：把分数门槛从 150 放到 100。
+                        // 设备不支持或没有指纹时读不到状态，整行不显示。
+                        if let relaxed = fpViewModel.relaxedMatching {
+                            Toggle(isOn: Binding(get: { relaxed },
+                                                 set: { fpViewModel.setRelaxedMatching($0) })) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("fingerprint.relaxed.title".localized)
+                                    Text("fingerprint.relaxed.detail".localized)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(!fpViewModel.isDeviceConnected || fpViewModel.gateController.isPresented)
+                        }
                     }
                     .padding(4)
                 }

@@ -226,6 +226,25 @@ struct FingerprintIconView: View {
 /// 传感器以 0x28 拒绝。第 6 步回到正中、与第 1 步重合是有意的：固件 1.8.8 起
 /// 只在这一步关掉区域控制，给核心指腹补一个样本。
 /// Out-of-range (0 pre-start, >6 done) returns .zero.
+///
+/// 固件 1.9.6 起一共 9 次（设备在通知里报 total）：1–5 同上（正中 + 上下
+/// 左右各偏一点）；6–9 是四个斜向各偏一点，合起来是围着平时落指位置的一圈。
+/// 不采指腹边缘：传感器只有约 10×4 mm，日常失败是落指偏了一点、与模板重叠
+/// 不够，不是按到了边缘。顺序是左上 → 右下 → 右上 → 左下，相邻两次离得远，
+/// 固件要求每次与上一次不同（重叠太多回 0x28）。下面几个函数先用
+/// enrollPoseStep 把「第几次」折算成姿势编号：1–6 沿用旧含义，9–12 = 左上 /
+/// 右下 / 右上 / 左下（7、8 是已去掉的「平时按法」，文案键还留着）。
+fileprivate func enrollPoseStep(_ progress: Int, total: Int) -> Int {
+    guard total >= 9 else { return progress }
+    if progress <= 5 { return progress }
+    return min(progress, 9) + 3
+}
+
+/// 姿势是不是要偏离正中（显示方向箭头）：上下左右 + 四个斜向。
+fileprivate func enrollPoseIsDirectional(_ pose: Int) -> Bool {
+    (pose >= 2 && pose <= 5) || (pose >= 9 && pose <= 12)
+}
+
 fileprivate func enrollOffsetForStep(_ progress: Int) -> CGSize {
     switch progress {
     case 1:      return .zero
@@ -234,6 +253,10 @@ fileprivate func enrollOffsetForStep(_ progress: Int) -> CGSize {
     case 4:      return CGSize(width: 0, height: -16)
     case 5:      return CGSize(width: 0, height: 16)
     case 6:      return .zero
+    case 9:      return CGSize(width: -12, height: -12)
+    case 10:     return CGSize(width: 12, height: 12)
+    case 11:     return CGSize(width: 12, height: -12)
+    case 12:     return CGSize(width: -12, height: 12)
     default:     return .zero
     }
 }
@@ -245,6 +268,10 @@ fileprivate func enrollArrowSymbolForStep(_ progress: Int) -> String {
     case 3:      return "arrow.right"
     case 4:      return "arrow.up"
     case 5:      return "arrow.down"
+    case 9:      return "arrow.up.left"
+    case 10:     return "arrow.down.right"
+    case 11:     return "arrow.up.right"
+    case 12:     return "arrow.down.left"
     default:     return "arrow.up"
     }
 }
@@ -258,6 +285,10 @@ fileprivate func enrollArrowOffsetForStep(_ progress: Int) -> CGSize {
     case 3:      return CGSize(width: 55, height: 0)    // 右侧
     case 4:      return CGSize(width: 0, height: -55)   // 顶部
     case 5:      return CGSize(width: 0, height: 55)    // 底部
+    case 9:      return CGSize(width: -44, height: -48)
+    case 10:     return CGSize(width: 44, height: 48)
+    case 11:     return CGSize(width: 44, height: -48)
+    case 12:     return CGSize(width: -44, height: 48)
     default:     return CGSize(width: 0, height: -55)
     }
 }
@@ -271,6 +302,12 @@ fileprivate func enrollTitleKeyForStep(_ progress: Int) -> String {
     case 4:      return "enroll.step.up"
     case 5:      return "enroll.step.down"
     case 6:      return "enroll.step.center.again"
+    case 7:      return "enroll.step.natural"
+    case 8:      return "enroll.step.reinforce"
+    case 9:      return "enroll.step.diag.upleft"
+    case 10:     return "enroll.step.diag.downright"
+    case 11:     return "enroll.step.diag.upright"
+    case 12:     return "enroll.step.diag.downleft"
     default:     return "enroll.step.center.first"
     }
 }
@@ -278,35 +315,47 @@ fileprivate func enrollTitleKeyForStep(_ progress: Int) -> String {
 /// True for steps where the target region moves (用于橙色闪烁提示).
 /// Under mode-1 every capture is a new region, so flash on each step ≥2 to
 /// draw the user's eye to the relocated ellipse.
-fileprivate func enrollIsTransitionStep(_ progress: Int) -> Bool {
-    progress >= 2 && progress <= 6
+fileprivate func enrollIsTransitionStep(_ progress: Int, total: Int) -> Bool {
+    // 9 步流程里第 2–9 次每次姿势都变。
+    guard total >= 9 else { return progress >= 2 && progress <= 6 }
+    return progress >= 2 && progress <= 9
 }
 
 // MARK: - Enrollment Sheet
 
+/// 登记示意图的尺寸。传感器直径与手指高度固定 1 : 1.2。
+fileprivate enum EnrollArt {
+    static let fingerWidth: CGFloat = 60
+    static let fingerHeight: CGFloat = 80
+    static let sensorDiameter: CGFloat = fingerHeight / 1.2
+}
+
 struct EnrollmentSheet: View {
     @ObservedObject var viewModel: FingerprintViewModel
     @Environment(\.dismiss) private var dismiss
-    @State private var pulseScale: CGFloat = 1.0
     @State private var arrowOpacity: Double = 1.0
     @State private var transitionFlash: Bool = false
     @State private var shakeOffset: CGFloat = 0   // overlap "shift finger" shake cue
 
-    /// Step the user should perform NEXT (1..6).
+    /// 下一次要按的是第几次（1..total）。
     /// `enrollmentProgress` 是已完成捕获帧数; UI 要提示下一帧姿势, 所以 +1.
-    /// progress=0 (init) → 1; progress=6 (完成) → 6.
+    private var nextPress: Int {
+        min(max(viewModel.enrollmentProgress + 1, 1), max(viewModel.enrollmentTotal, 1))
+    }
+
+    /// 下一次的姿势编号（见 enrollPoseStep）：1–6 分角度，7 平时的按法，8 强化。
     private var animProgress: Int {
-        min(max(viewModel.enrollmentProgress + 1, 1), 6)
+        enrollPoseStep(nextPress, total: viewModel.enrollmentTotal)
     }
 
     private var isTransitionStep: Bool {
-        enrollIsTransitionStep(animProgress)
+        enrollIsTransitionStep(nextPress, total: viewModel.enrollmentTotal)
     }
 
     /// 正中阶段 (step 1 与 step 6) 不显示方向箭头, 避免被误读为"向上偏移".
     /// 只有四向偏移步 (2 左 / 3 右 / 4 上 / 5 下) 显示箭头.
     private var showArrow: Bool {
-        animProgress >= 2 && animProgress <= 5
+        enrollPoseIsDirectional(animProgress)
     }
 
     /// 刚用旧手指过门：先停在「验证通过，换成新手指」，不摆采集引导
@@ -323,30 +372,24 @@ struct EnrollmentSheet: View {
                     .frame(width: 120, height: 120)
 
                 // 采集引导三件套。过渡期间只用 opacity 藏起来、不从视图树里摘掉：
-                // 摘掉再插回来时 pulseScale / arrowOpacity 已经是终值，
-                // repeatForever 等不到值变化，脉动就再也不会启动。
+                // 摘掉再插回来时 arrowOpacity 已经是终值，
+                // repeatForever 等不到值变化，箭头的闪动就再也不会启动。
                 Group {
-                    // pulse 圆（不变，等待手指视觉提示）
-                    // repeatForever 必须挂在这里，绝不能用 onAppear 里的
-                    // withAnimation：sheet 呈现时 onAppear 与布局在同一个事务中，
-                    // withAnimation 会把「内容从原点落到居中」这段位移也一起
-                    // repeatForever，整个对话框内容就在居中与左上角之间无限摆动。
-                    Circle()
-                        .stroke(Color.accentColor.opacity(0.3), lineWidth: 2)
-                        .frame(width: 60, height: 60)
-                        .scaleEffect(pulseScale)
-                        .opacity(2.0 - Double(pulseScale))
-                        .animation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true),
-                                   value: pulseScale)
-
                     // 手指椭圆（按 progress 偏移）
                     RoundedRectangle(cornerRadius: 30)
                         .fill(transitionFlash ? Color.orange : Color.accentColor)
-                        .frame(width: 60, height: 80)
+                        .frame(width: EnrollArt.fingerWidth, height: EnrollArt.fingerHeight)
                         .offset(enrollOffsetForStep(animProgress))
                         .offset(x: shakeOffset)   // horizontal shake on overlap reject
                         .opacity(viewModel.enrollmentProgress > 0 ? 1.0 : 0.5)
                         .animation(.easeInOut(duration: 0.3), value: animProgress)
+
+                    // 传感器：固定大小的圆环，不动、不呼吸，画在手指上面，
+                    // 能看出手指的哪一块压在传感器上。
+                    // 直径 : 手指高度 = 1 : 1.2（EnrollArt）。
+                    Circle()
+                        .stroke(Color.primary.opacity(0.55), lineWidth: 2)
+                        .frame(width: EnrollArt.sensorDiameter, height: EnrollArt.sensorDiameter)
 
                     // 方向箭头（位置 + symbol 都按 progress 切换, 正中阶段隐藏）
                     Image(systemName: enrollArrowSymbolForStep(animProgress))
@@ -355,7 +398,10 @@ struct EnrollmentSheet: View {
                         .offset(enrollArrowOffsetForStep(animProgress))
                         .opacity(showArrow ? arrowOpacity : 0)
                         .animation(.easeInOut(duration: 0.3), value: animProgress)
-                        // 同上：脉动只绑到 arrowOpacity，不走 onAppear 的 withAnimation
+                        // repeatForever 必须挂在这里，绝不能用 onAppear 里的
+                        // withAnimation：sheet 呈现时 onAppear 与布局在同一个事务中，
+                        // withAnimation 会把「内容从原点落到居中」这段位移也一起
+                        // repeatForever，整个对话框内容就在居中与左上角之间无限摆动。
                         .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true),
                                    value: arrowOpacity)
                 }
@@ -400,7 +446,10 @@ struct EnrollmentSheet: View {
         .padding(32)
         .frame(width: 300, height: 380)
         .onChange(of: viewModel.enrollmentProgress) { newProgress in
-            if enrollIsTransitionStep(newProgress) {
+            // 旧流程沿用原来的判断（按已完成次数）；9 步流程按「下一次」判断，
+            // 只在姿势真的要变时闪。
+            let total = viewModel.enrollmentTotal
+            if enrollIsTransitionStep(total >= 9 ? newProgress + 1 : newProgress, total: total) {
                 withAnimation(.easeInOut(duration: 0.15)) {
                     transitionFlash = true
                 }
@@ -434,10 +483,9 @@ struct EnrollmentSheet: View {
             // 反复从旁边飞入。async 到独立事务后，布局已定，动画只作用于
             // scale/opacity 本身。
             //
-            // 同理绝不能在这里包 withAnimation（见 pulse 圆处的注释），那是
+            // 同理绝不能在这里包 withAnimation（见箭头处的注释），那是
             // 同一个坑的另一种触发方式。
             DispatchQueue.main.async {
-                pulseScale = 1.6
                 arrowOpacity = 0.4   // 箭头脉动节奏（0.8s 周期）
             }
         }
@@ -454,7 +502,10 @@ class FingerprintViewModel: ObservableObject {
     @Published var isEnrolling = false
     @Published var enrollmentStatus = ""
     @Published var enrollmentProgress = 0
-    @Published var enrollmentTotal = 6  // Single-slot: 6 captures (mode-1 broad coverage)
+    @Published var enrollmentTotal = 6  // 设备在登记通知里报：旧固件 6，1.9.6 起 12
+    /// 「提高识别度」开关的当前值。nil = 设备不支持或还没读到，界面不显示开关。
+    @Published var relaxedMatching: Bool?
+    static let relaxedMatchingMinFirmware = FirmwareVersion("1.9.6")!
     @Published var overlapNudge = 0     // bumped on each mode-1 overlap reject → UI shake cue
     /// 刚用旧手指过门、还没开始采集：录入 sheet 显示「验证通过，换成新手指」。
     @Published var enrollHandoff = false
@@ -758,6 +809,13 @@ class FingerprintViewModel: ObservableObject {
             // user to shift position and bump the nudge so the sheet shakes.
             enrollmentStatus = "enroll.adjust.overlap".localized
             overlapNudge &+= 1
+        case .imageSmall:
+            // 这一次没采成：压得太靠外，传感器上的面积不够。进度不动，抖一下提示重按。
+            enrollmentStatus = "enroll.adjust.small".localized
+            overlapNudge &+= 1
+        case .imageMessy:
+            enrollmentStatus = "enroll.adjust.messy".localized
+            overlapNudge &+= 1
         case .complete:
             NSLog("FingerprintView: enrollment complete, old bitmap=0x%02X", fingerprintBitmap)
             isEnrolling = false
@@ -794,6 +852,7 @@ class FingerprintViewModel: ObservableObject {
 
         isDeviceConnected = bleManager.deviceState.isConnected
         refreshSwitchSlotSupport()
+        refreshRelaxedMatching()
 
         guard isDeviceConnected else {
             NSLog("FingerprintView: device not connected")
@@ -967,6 +1026,53 @@ class FingerprintViewModel: ObservableObject {
         currentEnrollSlot = nil
         endHandoff()
         bleManager.cancelEnrollment()
+    }
+
+    // MARK: - 提高识别度
+
+    /// 向设备读一次开关状态。旧固件不发这条命令。
+    func refreshRelaxedMatching() {
+        guard bleManager.deviceState.isConnected, let raw = bleManager.firmwareVersion else {
+            relaxedMatching = nil
+            return
+        }
+        let core = raw.split(separator: ".").prefix(3).joined(separator: ".")
+        guard FirmwareVersion(core).map({ $0 >= Self.relaxedMatchingMinFirmware }) ?? false else {
+            relaxedMatching = nil
+            return
+        }
+        bleManager.getFingerprintRelaxed { [weak self] value in
+            self?.relaxedMatching = value
+        }
+    }
+
+    func setRelaxedMatching(_ on: Bool) {
+        guard bleManager.deviceState.isConnected, !gateController.isPresented,
+              relaxedMatching != nil, relaxedMatching != on else { return }
+
+        if on {
+            // 这是降低安全余量的开关，先讲清楚代价再让用户摸指纹确认。
+            let confirm = NSAlert()
+            confirm.messageText = "fingerprint.relaxed.confirm.title".localized
+            confirm.informativeText = "fingerprint.relaxed.confirm.message".localized
+            confirm.addButton(withTitle: "alert.enable".localized)
+            confirm.addButton(withTitle: "alert.cancel".localized)
+            guard confirm.runModalOverSettings() == .alertFirstButtonReturn else { return }
+        }
+
+        gateController.present(title: "fingerprint.relaxed.gate.title".localized)
+        bleManager.setFingerprintRelaxed(on) { [weak self] success in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                LogManager.shared.log("FP relaxed matching -> \(on ? "on" : "off"): \(success ? "ok" : "failed")")
+                if success {
+                    self.gateController.reportSuccess()
+                    self.relaxedMatching = on
+                } else {
+                    self.gateController.reportFailed()
+                }
+            }
+        }
     }
 
     func testFingerprint() {

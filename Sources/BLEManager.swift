@@ -53,6 +53,9 @@ enum ImmurokCommand: UInt8 {
     // 指纹诊断模式（固件 1.9.5+）。载荷 [on]，开着时设备用 0x24 通知上报每次
     // 触摸的结局，且不发 0x21（不解锁）。60 秒自动失效，需要续期。
     case fpDiag = 0x14
+    // 指纹识别调节（固件 1.9.6+）。载荷 [op]：0xFF 查询 → [OK][relaxed]；
+    // 0 / 1 关 / 开「提高识别度」（分数门槛 150 → 100），要过指纹门。
+    case fpTune = 0x15
     case fpMatchAck = 0x22
     case pairInit = 0x30
     case pairConfirm = 0x31
@@ -86,6 +89,7 @@ struct FingerprintDiagEvent {
         case noMatch = 2      // 模组搜索未命中
         case noImage = 3      // 超时没搜成；ack 是最后一次提特征失败的确认码
         case noFinger = 4     // 上电后没看到手指（一碰即走）
+        case learn = 5        // 命中之后的自学习（固件 1.9.6+）：ack 0 = 模组做了比对，分数是它这次给的
     }
     let outcome: Outcome
     let ack: UInt8
@@ -162,6 +166,8 @@ enum EnrollEvent: UInt8 {
     case liftFinger = 0x03
     case complete = 0x04
     case overlap = 0x06   // (mode 1) too much overlap — shift finger, re-press
+    case imageSmall = 0x07  // 接触面积太小（压得太靠外），这一次不算，重按（固件 1.9.6+）
+    case imageMessy = 0x08  // 图像太乱，这一次不算，重按（固件 1.9.6+）
     case failed = 0xFF
 }
 
@@ -806,6 +812,44 @@ class BLEManager: NSObject {
             let ok = response != nil && response!.count >= 1 && response![0] == ImmurokStatus.ok.rawValue
             NSLog("BLEManager: Cancel enrollment result: %@", ok ? "OK" : "failed")
             completion?(ok)
+        }
+    }
+
+    /// 读「提高识别度」开关（固件 1.9.6+）。主线程回调；nil = 读不到（旧固件、
+    /// 没有指纹或未连接）。
+    func getFingerprintRelaxed(completion: @escaping (Bool?) -> Void) {
+        guard deviceState.isConnected else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        sendCommand(.fpTune, payload: [0xFF]) { response in
+            var value: Bool?
+            if let r = response, r.count == 2, r[0] == ImmurokStatus.ok.rawValue {
+                value = r[1] != 0
+            }
+            DispatchQueue.main.async { completion(value) }
+        }
+    }
+
+    /// 开关「提高识别度」。设备要求先过指纹门，流程与删除指纹相同。
+    func setFingerprintRelaxed(_ on: Bool, completion: @escaping (Bool) -> Void) {
+        guard deviceState.isConnected else {
+            completion(false)
+            return
+        }
+        sendCommand(.fpTune, payload: [on ? 1 : 0]) { [weak self] response in
+            guard let status = response?.first else {
+                completion(false)
+                return
+            }
+            if status == ImmurokStatus.waitFingerprint.rawValue {
+                self?.pendingGateCompletion = completion
+                self?.startGateTimeout()
+                DispatchQueue.main.async { NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil) }
+            } else {
+                Task { @MainActor in LogManager.shared.log("FP tune refused: 0x\(String(format: "%02x", status))") }
+                completion(false)
+            }
         }
     }
 
@@ -2720,6 +2764,8 @@ extension BLEManager: CBPeripheralDelegate {
             case 0x03: event = .liftFinger
             case 0x04: event = .complete
             case 0x06: event = .overlap
+            case 0x07: event = .imageSmall
+            case 0x08: event = .imageMessy
             case 0xFD, 0xFE, 0xFF: event = .failed
             default:
                 if current == total && total > 0 {

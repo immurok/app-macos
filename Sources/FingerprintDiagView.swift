@@ -14,8 +14,16 @@ final class FingerprintDiagViewModel: ObservableObject {
 
     enum Kind: String {
         case match, belowFloor, noMatch, imageMessy, imageSmall, noImage, noFinger, longPress
+        /// 命中之后设备让模组做的一次自学习比对（固件 1.9.6+）。不算一次触摸。
+        /// learn = 模组比对完并给了分数；learnTimeout = 命令发了但模组没在时限内
+        /// 应答（多半是手指已经抬起），设备已取消；learnNoMatch = 模组说这一帧
+        /// 对不上；learnError = 其它确认码。
+        case learn, learnTimeout, learnNoMatch, learnError
 
-        var isTouch: Bool { self != .longPress }
+        var isLearn: Bool {
+            self == .learn || self == .learnTimeout || self == .learnNoMatch || self == .learnError
+        }
+        var isTouch: Bool { self != .longPress && !isLearn }
         /// 失败发生在采图阶段（手指/传感器状况），而不是比对阶段
         var isImageProblem: Bool {
             self == .imageMessy || self == .imageSmall || self == .noImage || self == .noFinger
@@ -24,7 +32,7 @@ final class FingerprintDiagViewModel: ObservableObject {
         var color: Color {
             switch self {
             case .match: return .green
-            case .longPress: return .secondary
+            case .longPress, .learn, .learnTimeout, .learnNoMatch, .learnError: return .secondary
             case .belowFloor, .noMatch: return .red
             default: return .orange
             }
@@ -38,6 +46,8 @@ final class FingerprintDiagViewModel: ObservableObject {
         let slot: Int?
         let score: Int?
         let elapsedMs: Int?
+        /// 模组确认码，只有自学习那几种记录带（报告里用来分清超时和没对上）
+        var ack: UInt8? = nil
     }
 
     struct SlotStat: Identifiable {
@@ -51,8 +61,11 @@ final class FingerprintDiagViewModel: ObservableObject {
 
     enum State { case starting, running, unsupported, disconnected }
 
-    /// 固件侧的二次分数门槛（FP_MIN_MATCH_SCORE），只用于界面标注。
-    static let scoreFloor = 150
+    /// 固件侧的二次分数门槛，只用于界面标注。默认 150；用户打开「提高识别度」
+    /// 后是 100（固件 1.9.6+，打开调试页时向设备查一次）。
+    static let defaultScoreFloor = 150
+    static let relaxedScoreFloor = 100
+    @Published private(set) var scoreFloor = FingerprintDiagViewModel.defaultScoreFloor
     /// 分数条的满刻度。R559S 的分数大致在 0–400。
     static let scoreScale = 400
     static let minFirmware = FirmwareVersion("1.9.5")!
@@ -76,6 +89,11 @@ final class FingerprintDiagViewModel: ObservableObject {
         }
         bleManager.onDiagLongPress = { [weak self] in
             Task { @MainActor in self?.append(.longPress, slot: nil, score: nil, ms: nil) }
+        }
+        bleManager.getFingerprintRelaxed { [weak self] relaxed in
+            Task { @MainActor in
+                self?.scoreFloor = relaxed == true ? Self.relaxedScoreFloor : Self.defaultScoreFloor
+            }
         }
         renew()
         // 设备侧 60 秒自动失效，20 秒续一次；断连重连后也靠它重新打开。
@@ -128,11 +146,21 @@ final class FingerprintDiagViewModel: ObservableObject {
             append(kind, slot: nil, score: nil, ms: event.elapsedMs)
         case .noFinger:
             append(.noFinger, slot: nil, score: nil, ms: event.elapsedMs)
+        case .learn:
+            // ack 0 = 模组完成了比对并给了分数；其它 = 没比上或没应答（手指已抬起）
+            // 0xFF 是设备自己填的：等到时限模组也没应答。0x08 / 0x09 是模组的
+            // 「不匹配 / 没搜到」。
+            switch event.ack {
+            case 0x00: append(.learn, slot: event.slot, score: event.score, ms: nil, ack: event.ack)
+            case 0xFF: append(.learnTimeout, slot: nil, score: nil, ms: nil, ack: event.ack)
+            case 0x08, 0x09: append(.learnNoMatch, slot: nil, score: nil, ms: nil, ack: event.ack)
+            default: append(.learnError, slot: nil, score: nil, ms: nil, ack: event.ack)
+            }
         }
     }
 
-    private func append(_ kind: Kind, slot: Int?, score: Int?, ms: Int?) {
-        records.insert(Record(date: Date(), kind: kind, slot: slot, score: score, elapsedMs: ms), at: 0)
+    private func append(_ kind: Kind, slot: Int?, score: Int?, ms: Int?, ack: UInt8? = nil) {
+        records.insert(Record(date: Date(), kind: kind, slot: slot, score: score, elapsedMs: ms, ack: ack), at: 0)
         if records.count > 500 { records.removeLast(records.count - 500) }
     }
 
@@ -141,7 +169,14 @@ final class FingerprintDiagViewModel: ObservableObject {
     var touches: [Record] { records.filter { $0.kind.isTouch } }
     var matches: [Record] { records.filter { $0.kind == .match } }
 
+    /// 成功率，不算「触摸太短」（手指没停住，传感器没采到图，谈不上认没认出）。
     var successRate: Int? {
+        let total = touches.filter { $0.kind != .noFinger }.count
+        return total == 0 ? nil : Int((Double(matches.count) / Double(total) * 100).rounded())
+    }
+
+    /// 成功率，「触摸太短」也算失败。
+    var successRateAll: Int? {
         let total = touches.count
         return total == 0 ? nil : Int((Double(matches.count) / Double(total) * 100).rounded())
     }
@@ -158,7 +193,7 @@ final class FingerprintDiagViewModel: ObservableObject {
 
     /// 模组认出来的每个槽位的分数分布（含分数没过线的那些）
     var slotStats: [SlotStat] {
-        let scored = records.filter { $0.slot != nil && $0.score != nil }
+        let scored = records.filter { $0.kind.isTouch && $0.slot != nil && $0.score != nil }
         return Dictionary(grouping: scored, by: { $0.slot! }).map { slot, items in
             let scores = items.compactMap(\.score)
             return SlotStat(slot: slot, hits: scores.count, minScore: scores.min() ?? 0,
@@ -193,8 +228,10 @@ final class FingerprintDiagViewModel: ObservableObject {
         var lines = [
             "immurok fingerprint test",
             "app \(app) / firmware \(bleManager.firmwareVersion ?? "?") / macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
-            "touches \(touches.count), matched \(matches.count)" + (successRate.map { " (\($0)%)" } ?? ""),
-            "avg score \(averageScore.map(String.init) ?? "-"), avg match time \(averageMatchMs.map { "\($0) ms" } ?? "-"), score floor \(Self.scoreFloor)",
+            "touches \(touches.count), matched \(matches.count)"
+                + (successRate.map { " (\($0)% excluding too-short touches" } ?? " (-")
+                + (successRateAll.map { ", \($0)% of all touches)" } ?? ")"),
+            "avg score \(averageScore.map(String.init) ?? "-"), avg match time \(averageMatchMs.map { "\($0) ms" } ?? "-"), score floor \(scoreFloor)",
         ]
         for stat in slotStats {
             lines.append("slot \(stat.slot): hits \(stat.hits), score min/avg/max \(stat.minScore)/\(stat.avgScore)/\(stat.maxScore)")
@@ -202,12 +239,25 @@ final class FingerprintDiagViewModel: ObservableObject {
         for failure in failureCounts {
             lines.append("\(failure.kind.rawValue): \(failure.count)")
         }
+        // 自学习单列：它不算触摸，也不算失败
+        let learns = records.filter { $0.kind.isLearn }
+        if !learns.isEmpty {
+            let scores = learns.filter { $0.kind == .learn }.compactMap(\.score)
+            var line = "learn: \(scores.count) scored"
+            if !scores.isEmpty { line += " (avg \(scores.reduce(0, +) / scores.count))" }
+            for kind in [Kind.learnTimeout, .learnNoMatch, .learnError] {
+                let n = learns.filter { $0.kind == kind }.count
+                if n > 0 { line += ", \(kind.rawValue) \(n)" }
+            }
+            lines.append(line)
+        }
         lines.append("--")
         for record in records.reversed() {
             var line = "\(formatter.string(from: record.date)) \(record.kind.rawValue)"
             if let slot = record.slot { line += " slot=\(slot)" }
             if let score = record.score { line += " score=\(score)" }
             if let ms = record.elapsedMs { line += " \(ms)ms" }
+            if let ack = record.ack, ack != 0 { line += String(format: " ack=0x%02x", ack) }
             lines.append(line)
         }
         return lines.joined(separator: "\n")
@@ -257,7 +307,9 @@ struct FingerprintDiagSheet: View {
 
             HStack(spacing: 10) {
                 statTile("diag.stat.touches", "\(model.touches.count)")
-                statTile("diag.stat.rate", model.successRate.map { "\($0)%" } ?? "-", tint: rateTint)
+                statTile("diag.stat.rate", model.successRate.map { "\($0)%" } ?? "-", tint: rateTint,
+                         minor: model.successRateAll.map { "/\($0)%" })
+                    .help("diag.stat.rate.help".localized)
                 statTile("diag.stat.score", model.averageScore.map(String.init) ?? "-")
                 statTile("diag.stat.time", model.averageMatchMs.map { "\($0) ms" } ?? "-")
             }
@@ -270,7 +322,7 @@ struct FingerprintDiagSheet: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
 
             HStack(alignment: .top, spacing: 12) {
-                panel("diag.slots".localized(FingerprintDiagViewModel.scoreFloor)) {
+                panel("diag.slots".localized(model.scoreFloor)) {
                     if model.slotStats.isEmpty {
                         emptyText("diag.slots.empty")
                     } else {
@@ -281,7 +333,7 @@ struct FingerprintDiagSheet: View {
                                 Text("diag.slots.hits".localized(stat.hits)).foregroundColor(.secondary)
                                 Text("\(stat.minScore) / \(stat.avgScore) / \(stat.maxScore)")
                                     .monospacedDigit()
-                                    .foregroundColor(stat.minScore < FingerprintDiagViewModel.scoreFloor ? .red : .primary)
+                                    .foregroundColor(stat.minScore < model.scoreFloor ? .red : .primary)
                             }
                         }
                     }
@@ -349,10 +401,15 @@ struct FingerprintDiagSheet: View {
         return rate >= 90 ? .green : (rate >= 70 ? .orange : .red)
     }
 
-    private func statTile(_ key: String, _ value: String, tint: Color = .primary) -> some View {
+    private func statTile(_ key: String, _ value: String, tint: Color = .primary, minor: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(key.localized).font(.caption).foregroundColor(.secondary)
-            Text(value).font(.title2.weight(.semibold)).monospacedDigit().foregroundColor(tint)
+            HStack(alignment: .firstTextBaseline, spacing: 1) {
+                Text(value).font(.title2.weight(.semibold)).monospacedDigit().foregroundColor(tint)
+                if let minor {
+                    Text(minor).font(.caption).monospacedDigit().foregroundColor(.secondary)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
@@ -380,13 +437,18 @@ struct FingerprintDiagSheet: View {
                 .monospacedDigit()
                 .foregroundColor(.secondary)
             Circle().fill(record.kind.color).frame(width: 7, height: 7)
+            // 长按这一行带一句抬指提示，比别的长；它没有槽位和分数，整行都给它。
+            let wide = record.kind == .longPress
             Text(record.kind.titleKey.localized)
-                .foregroundColor(record.kind == .longPress ? .secondary : .primary)
-                .frame(width: 150, alignment: .leading)
+                .foregroundColor(record.kind.isTouch ? .primary : .secondary)
+                .frame(width: wide ? nil : 150, alignment: .leading)
                 .lineLimit(1)
-            Text(record.slot.map(slotName) ?? "")
-                .frame(width: 110, alignment: .leading)
-                .lineLimit(1)
+                .layoutPriority(wide ? 1 : 0)
+            if !wide {
+                Text(record.slot.map(slotName) ?? "")
+                    .frame(width: 110, alignment: .leading)
+                    .lineLimit(1)
+            }
             if let score = record.score {
                 scoreBar(score)
                 Text("\(score)").monospacedDigit().frame(width: 34, alignment: .trailing)
@@ -406,11 +468,11 @@ struct FingerprintDiagSheet: View {
         GeometryReader { geo in
             let scale = Double(FingerprintDiagViewModel.scoreScale)
             let fill = min(Double(score) / scale, 1) * geo.size.width
-            let floorX = Double(FingerprintDiagViewModel.scoreFloor) / scale * geo.size.width
+            let floorX = Double(model.scoreFloor) / scale * geo.size.width
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.08))
                 Capsule()
-                    .fill(score >= FingerprintDiagViewModel.scoreFloor ? Color.green : Color.red)
+                    .fill(score >= model.scoreFloor ? Color.green : Color.red)
                     .frame(width: max(fill, 2))
                 Rectangle().fill(Color.primary.opacity(0.5)).frame(width: 1).offset(x: floorX)
             }
