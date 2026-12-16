@@ -2045,6 +2045,7 @@ struct PermissionsTabView: View {
     @AppStorage("immurok.sshAgentEnabled") private var sshAgentEnabled = true
     @AppStorage("immurok.cliEnabled") private var cliEnabled = true
     @AppStorage("immurok.quickFillEnabled") private var quickFillEnabled = true
+    @AppStorage(QuickFillTyping.typeInsteadOfPasteKey) private var quickFillTypeInsteadOfPaste = false
     // 强认证已启用后用户把顶部横幅收起（缩成右上角盾牌）
     @AppStorage("immurok.pamBannerDismissed") private var pamBannerDismissed = false
     // Empty string = silent. Read by AppDelegate.handleFingerprintMatch.
@@ -2258,6 +2259,15 @@ struct PermissionsTabView: View {
                         set: { toggleQuickFill($0) }
                     )
                 )
+                if quickFillEnabled {
+                    Divider()
+                    permissionRow(
+                        icon: "keyboard",
+                        titleKey: "permission.quickfill.type",
+                        hintKey: "permission.quickfill.type.hint",
+                        isOn: $quickFillTypeInsteadOfPaste
+                    )
+                }
             }
         }
         .padding(.horizontal, 20)

@@ -406,6 +406,8 @@
   "permission.passwords.hint": "「パスワード」App のロック解除時に指紋でログインパスワードを自動入力します",
   "permission.quickfill": "クイック入力",
   "permission.quickfill.hint": "グローバルホットキーでフローティングパネルを開き、キーを素早く検索して入力します",
+  "permission.quickfill.type": "貼り付けの代わりに入力（API キー）",
+  "permission.quickfill.type.hint": "API シークレットをクリップボード経由で貼り付けず、キー入力として送信します。画面共有 / VNC セッションのログイン画面など、貼り付けが使えない場面向けです。",
   "permission.screen.lock": "画面ロック",
   "permission.screen.lock.hint": "センサーを約 2 秒長押しすると画面をロックします",
   "permission.screen.lock.sound.tip": "ロックサウンド",
