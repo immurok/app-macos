@@ -121,6 +121,7 @@ final class TargetPicker {
     }
 
     private func updateHighlight(at point: CGPoint) {
+        if let screen = NSScreen.underMouse { moveOverlay(to: screen) }
         guard let p = probe(at: point) else { highlightView?.update(frame: nil, text: nil, ok: false); return }
         let ok = p.verdict == .eligible
         highlightView?.update(frame: p.frame, text: "\(p.appName) · \(Self.hint(for: p.verdict))", ok: ok)
@@ -361,8 +362,8 @@ final class TargetPicker {
     // MARK: - Overlay
 
     private func setupOverlay() {
-        // 覆盖主显示器（primary，global top-left = 0,0），flipped view 里直接用 AX 全局坐标绘制。
-        guard let screen = NSScreen.screens.first else { return }
+        // Covers the display under the mouse; moveOverlay(to:) follows the pointer to other displays.
+        guard let screen = NSScreen.underMouse else { return }
         let win = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
         win.level = .screenSaver
         win.isOpaque = false
@@ -374,14 +375,26 @@ final class TargetPicker {
         win.orderFrontRegardless()
         overlay = win
         highlightView = view
+        moveOverlay(to: screen)
+    }
+
+    /// AX frames are global top-left coordinates (origin at the primary display's
+    /// top-left), so the view shifts them by its display's top-left in that space.
+    private func moveOverlay(to screen: NSScreen) {
+        guard let overlay, let highlightView else { return }
+        if overlay.frame != screen.frame { overlay.setFrame(screen.frame, display: false) }
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.maxY
+        highlightView.origin = CGPoint(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY)
     }
 }
 
-/// 覆盖层里画绿框 + 信息卡。坐标用全局 top-left（primary 屏），view 为 flipped。
+/// Draws the green box + info card. Input frames are global AX top-left coordinates, shifted by `origin`; the view is flipped.
 private final class HighlightView: NSView {
     private var box: CGRect?
     private var label: String?
     private var ok = false
+    /// Top-left of this view's display in global AX coordinates.
+    var origin = CGPoint.zero
     override var isFlipped: Bool { true }
 
     func update(frame: CGRect?, text: String?, ok: Bool) {
@@ -390,7 +403,7 @@ private final class HighlightView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let box else { return }
+        guard let box = box?.offsetBy(dx: -origin.x, dy: -origin.y) else { return }
         let tint: NSColor = ok ? .systemGreen : .systemRed
         tint.withAlphaComponent(0.9).setStroke()
         let path = NSBezierPath(rect: box); path.lineWidth = 3; path.stroke()
