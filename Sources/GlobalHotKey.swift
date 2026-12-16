@@ -1,9 +1,14 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// 全局热键监听器（默认 Ctrl+\，可自定义）
+/// Registered via Carbon `RegisterEventHotKey`, not an `NSEvent` monitor: global
+/// monitors receive nothing while Secure Event Input is active (any focused password
+/// field), which is exactly where Quick Fill is needed. Carbon hotkeys keep firing
+/// there, except combinations of only Option or Option+Shift.
 class GlobalHotKey {
-    private var globalMonitor: Any?
-    private var localMonitor: Any?
+    private var hotKeyRef: EventHotKeyRef?
+    private var handlerRef: EventHandlerRef?
     var onTrigger: (() -> Void)?
 
     // UserDefaults keys
@@ -27,37 +32,50 @@ class GlobalHotKey {
         return NSEvent.ModifierFlags(rawValue: UInt(UserDefaults.standard.integer(forKey: modifiersKey)))
     }
 
-    func register() {
-        let keyCode = Self.storedKeyCode
-        let mods = Self.storedModifiers
-        let checkMask: NSEvent.ModifierFlags = [.control, .option, .command, .shift]
+    static func carbonModifiers(_ flags: NSEvent.ModifierFlags) -> UInt32 {
+        var result: UInt32 = 0
+        if flags.contains(.control) { result |= UInt32(controlKey) }
+        if flags.contains(.option) { result |= UInt32(optionKey) }
+        if flags.contains(.shift) { result |= UInt32(shiftKey) }
+        if flags.contains(.command) { result |= UInt32(cmdKey) }
+        return result
+    }
 
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == keyCode && event.modifierFlags.intersection(checkMask) == mods.intersection(checkMask) {
-                DispatchQueue.main.async {
-                    self?.onTrigger?()
-                }
-            }
+    func register() {
+        guard hotKeyRef == nil else { return }
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                      eventKind: UInt32(kEventHotKeyPressed))
+        // Only one hotkey is registered, so any hotkey event for this handler is ours.
+        let handlerStatus = InstallEventHandler(GetApplicationEventTarget(), { _, _, userData in
+            guard let userData else { return OSStatus(eventNotHandledErr) }
+            let hotKey = Unmanaged<GlobalHotKey>.fromOpaque(userData).takeUnretainedValue()
+            DispatchQueue.main.async { hotKey.onTrigger?() }
+            return noErr
+        }, 1, &eventType, Unmanaged.passUnretained(self).toOpaque(), &handlerRef)
+        guard handlerStatus == noErr else {
+            NSLog("GlobalHotKey: InstallEventHandler failed: %d", handlerStatus)
+            return
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == keyCode && event.modifierFlags.intersection(checkMask) == mods.intersection(checkMask) {
-                DispatchQueue.main.async {
-                    self?.onTrigger?()
-                }
-                return nil
-            }
-            return event
+
+        let hotKeyId = EventHotKeyID(signature: OSType(0x696D_6B71), id: 1) // 'imkq'
+        let status = RegisterEventHotKey(UInt32(Self.storedKeyCode),
+                                         Self.carbonModifiers(Self.storedModifiers),
+                                         hotKeyId, GetApplicationEventTarget(), 0, &hotKeyRef)
+        if status != noErr {
+            // eventHotKeyExistsErr: another app already owns this combination.
+            NSLog("GlobalHotKey: RegisterEventHotKey failed: %d", status)
+            unregister()
         }
     }
 
     func unregister() {
-        if let monitor = globalMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalMonitor = nil
+        if let hotKeyRef {
+            UnregisterEventHotKey(hotKeyRef)
+            self.hotKeyRef = nil
         }
-        if let monitor = localMonitor {
-            NSEvent.removeMonitor(monitor)
-            localMonitor = nil
+        if let handlerRef {
+            RemoveEventHandler(handlerRef)
+            self.handlerRef = nil
         }
     }
 
