@@ -127,7 +127,7 @@ mkdir -p "$BUNDLE/Contents/Resources"
 # ---------------------------------------------------------------------------
 log_step "Building uninstall pkg"
 UNINST_SCRIPTS="$(mktemp -d)"
-cp "$PKG_DIR/uninstall-postinstall" "$UNINST_SCRIPTS/postinstall"
+bash "$PKG_DIR/render-uninstaller.sh" full "$UNINST_SCRIPTS/postinstall"
 chmod +x "$UNINST_SCRIPTS/postinstall"
 pkgbuild --nopayload --scripts "$UNINST_SCRIPTS" \
     --identifier "com.immurok.uninstall" --version "$VERSION" \
@@ -137,6 +137,19 @@ productsign --sign "$INSTALLER_IDENTITY" \
     "$BUNDLE/Contents/Resources/immurok_uninstall.pkg"
 rm -f "$DIST_DIR/immurok_uninstall_unsigned.pkg"
 log_info "Uninstall pkg signed + bundled into app Resources"
+
+# Separate signed preservation package for Homebrew: policy is sealed in its
+# generated script, never inferred from a shared filesystem marker.
+rm -f "$UNINST_SCRIPTS/postinstall"
+bash "$PKG_DIR/render-uninstaller.sh" preserve "$UNINST_SCRIPTS/postinstall"
+pkgbuild --nopayload --scripts "$UNINST_SCRIPTS" \
+    --identifier "com.immurok.preserve-uninstall" --version "$VERSION" \
+    "$DIST_DIR/immurok_preserve_uninstall_unsigned.pkg"
+productsign --sign "$INSTALLER_IDENTITY" \
+    "$DIST_DIR/immurok_preserve_uninstall_unsigned.pkg" \
+    "$BUNDLE/Contents/Resources/immurok_preserve_uninstall.pkg"
+rm -f "$DIST_DIR/immurok_preserve_uninstall_unsigned.pkg"
+log_info "Preservation uninstall pkg signed + bundled"
 
 # Build the (nopayload) repair pkg: re-adds the immurok PAM line that a macOS
 # upgrade strips from /etc/pam.d/authorization. Runs via system_installd (the
@@ -196,6 +209,9 @@ mkdir -p "$WORK/payload/Library/Application Support/immurok"
 cp "$BUNDLE/Contents/Resources/immurok_uninstall.pkg" \
     "$WORK/payload/Library/Application Support/immurok/immurok_uninstall.pkg"
 chmod 644 "$WORK/payload/Library/Application Support/immurok/immurok_uninstall.pkg"
+cp "$BUNDLE/Contents/Resources/immurok_preserve_uninstall.pkg" \
+    "$WORK/payload/Library/Application Support/immurok/immurok_preserve_uninstall.pkg"
+chmod 644 "$WORK/payload/Library/Application Support/immurok/immurok_preserve_uninstall.pkg"
 
 # Disable bundle relocation (else Installer may target an existing copy
 # elsewhere instead of /Applications).
