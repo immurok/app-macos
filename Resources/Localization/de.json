@@ -396,6 +396,7 @@
   "permission.configure": "Einrichten",
   "permission.configured": "Eingerichtet",
   "permission.hotkey.recording": "Tastenkürzel drücken…",
+  "permission.hotkey.optionOnly": "Kürzel nur mit Option (oder Option+Shift) lösen nicht aus, solange ein Passwortfeld den Fokus hat (Keylogger-Schutz von macOS). Control oder Command hinzunehmen.",
   "permission.modify": "Ändern",
   "permission.onepassword": "1Password",
   "permission.onepassword.configure": "1Password-Entsperrpasswort festlegen",

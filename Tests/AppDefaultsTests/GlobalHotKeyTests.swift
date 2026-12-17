@@ -10,4 +10,13 @@ final class GlobalHotKeyTests: XCTestCase {
         XCTAssertEqual(GlobalHotKey.carbonModifiers([.option, .capsLock]), UInt32(optionKey))
         XCTAssertEqual(GlobalHotKey.carbonModifiers([]), 0)
     }
+
+    func testOptionOnlyDetection() {
+        XCTAssertTrue(GlobalHotKey.isOptionOnly([.option]))
+        XCTAssertTrue(GlobalHotKey.isOptionOnly([.option, .shift]))
+        XCTAssertFalse(GlobalHotKey.isOptionOnly([.option, .control]))
+        XCTAssertFalse(GlobalHotKey.isOptionOnly([.option, .command]))
+        XCTAssertFalse(GlobalHotKey.isOptionOnly([.control]))
+        XCTAssertFalse(GlobalHotKey.isOptionOnly([.shift]))
+    }
 }

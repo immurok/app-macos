@@ -396,6 +396,7 @@
   "permission.configure": "Configurar",
   "permission.configured": "Configurado",
   "permission.hotkey.recording": "Pressione o atalho…",
+  "permission.hotkey.optionOnly": "Atalhos só com Option (ou Option+Shift) não funcionam enquanto um campo de senha está em foco (regra anti-keylogger do macOS). Adicione Control ou Command.",
   "permission.modify": "Modificar",
   "permission.onepassword": "1Password",
   "permission.onepassword.configure": "Definir a senha de desbloqueio do 1Password",

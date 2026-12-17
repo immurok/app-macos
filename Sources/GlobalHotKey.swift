@@ -41,6 +41,13 @@ class GlobalHotKey {
         return result
     }
 
+    /// Option-only and Option+Shift-only hotkeys do not fire while Secure Event Input
+    /// is active (macOS anti-keylogging rule), i.e. not in password fields.
+    static func isOptionOnly(_ flags: NSEvent.ModifierFlags) -> Bool {
+        let mods = flags.intersection([.control, .option, .command, .shift])
+        return mods.contains(.option) && mods.isDisjoint(with: [.control, .command])
+    }
+
     func register() {
         guard hotKeyRef == nil else { return }
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
