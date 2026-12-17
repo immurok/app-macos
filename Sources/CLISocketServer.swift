@@ -145,13 +145,20 @@ class CLISocketServer {
         var tv = timeval(tv_sec: 10, tv_usec: 0)
         setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        // Read request
-        var buffer = [CChar](repeating: 0, count: 1024)
-        let n = recv(clientSocket, &buffer, buffer.count - 1, 0)
-        guard n > 0 else { return }
+        // Read request (up to 16 KB line for base64 automation payloads)
+        var raw = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while raw.count < 16384 {
+            let n = recv(clientSocket, &chunk, chunk.count, 0)
+            if n <= 0 { break }
+            raw.append(chunk, count: n)
+            if raw.contains(0x0A) { break }
+        }
+        guard !raw.isEmpty,
+              let decodedReq = String(data: raw, encoding: .utf8) else { return }
 
-        let request = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
-        NSLog("CLISocketServer: Received: %@", request)
+        let request = decodedReq.trimmingCharacters(in: .whitespacesAndNewlines)
+        NSLog("CLISocketServer: Received: %@", AutomationIPCValidator.redactedLogLine(for: request))
 
         // 真机自动化测试控制面，只在 -DTEST_HOOKS 构建里存在；root 不放行。
         if request.hasPrefix("TEST:") {
@@ -161,6 +168,15 @@ class CLISocketServer {
             #else
             sendLine(clientSocket, "ERROR:UNKNOWN_COMMAND")
             #endif
+            return
+        }
+
+        if let ipcCmdResult = AutomationIPCCommand.parse(request) {
+            if isRoot {
+                sendLine(clientSocket, "ERROR:UNKNOWN_COMMAND")
+                return
+            }
+            handleAutomationIPC(clientSocket, commandResult: ipcCmdResult)
             return
         }
 
@@ -517,6 +533,128 @@ class CLISocketServer {
         spinner?.stop(.approved)
         overlay?.finish(.approved)
         sendLine(clientSocket, "OK:\(code)")
+    }
+
+    /// Handles owner-UID `STATUS` and `AUTOMATION:*` local companion bridge commands.
+    private func handleAutomationIPC(
+        _ clientSocket: Int32,
+        commandResult: Result<AutomationIPCCommand, AutomationIPCError>
+    ) {
+        switch commandResult {
+        case .failure(let err):
+            sendLine(clientSocket, err.rawValue)
+
+        case .success(.status):
+            let activity = DeviceActivityCoordinator.shared.currentActivity?.rawValue
+            let snapshot = ImmurokStatusSnapshot(
+                deviceConnected: bleManager.deviceState.isConnected,
+                deviceVerified: bleManager.isDeviceVerified,
+                pendingGateKind: activity,
+                pendingGateTitle: activity == "auth" ? "Fingerprint approval pending" : nil
+            )
+            if let data = try? JSONEncoder().encode(snapshot),
+               let json = String(data: data, encoding: .utf8) {
+                sendLine(clientSocket, "OK:\(json)")
+            } else {
+                sendLine(clientSocket, "ERROR:ENCODE_FAILED")
+            }
+
+        case .success(.list):
+            let entries: [AutomationListEntry] = DispatchQueue.main.sync {
+                let store = AutomationStore.shared
+                return store.items.map { AutomationListEntry(item: $0, hasPassword: store.hasPassword($0)) }
+            }
+            if let data = try? JSONEncoder().encode(AutomationListResponse(items: entries)),
+               let json = String(data: data, encoding: .utf8) {
+                sendLine(clientSocket, "OK:\(json)")
+            } else {
+                sendLine(clientSocket, "ERROR:ENCODE_FAILED")
+            }
+
+        case .success(.upsert(let raw)):
+            guard let incoming = try? JSONDecoder().decode(AutomationItem.self, from: raw) else {
+                sendLine(clientSocket, AutomationIPCError.invalidFormat.rawValue)
+                return
+            }
+            guard case .success(let validated) = AutomationIPCValidator.validateUpsert(incoming) else {
+                sendLine(clientSocket, AutomationIPCError.invalidItem.rawValue)
+                return
+            }
+            let result: Result<String, AutomationIPCError> = DispatchQueue.main.sync {
+                let store = AutomationStore.shared
+                if let existing = store.items.first(where: { $0.id == validated.id }) {
+                    if existing.builtinKey != nil {
+                        // Built-in identities remain read-only; only enabled state updates here.
+                        if validated.enabled && !store.hasPassword(existing) {
+                            return .failure(.passwordRequired)
+                        }
+                        store.setEnabled(validated.enabled, id: existing.id)
+                        return .success(existing.id.uuidString)
+                    }
+                    store.update(validated)
+                    return .success(validated.id.uuidString)
+                }
+                if validated.builtinKey != nil {
+                    return .failure(.forbiddenBuiltin)
+                }
+                store.add(validated)
+                return .success(validated.id.uuidString)
+            }
+            switch result {
+            case .success(let id): sendLine(clientSocket, "OK:\(id)")
+            case .failure(let err): sendLine(clientSocket, err.rawValue)
+            }
+
+        case .success(.setSecret(let id, let secretData)):
+            guard let secret = String(data: secretData, encoding: .utf8), !secret.isEmpty else {
+                sendLine(clientSocket, AutomationIPCError.invalidFormat.rawValue)
+                return
+            }
+            let err: AutomationIPCError? = DispatchQueue.main.sync {
+                let store = AutomationStore.shared
+                guard let item = store.items.first(where: { $0.id == id }) else {
+                    return .notFound
+                }
+                guard AutomationIPCValidator.canSetSecret(for: item) else {
+                    return .loginPasswordProtected
+                }
+                store.setPassword(secret, for: item)
+                store.setEnabled(true, id: item.id)
+                return nil
+            }
+            sendLine(clientSocket, err?.rawValue ?? "OK")
+
+        case .success(.toggle(let id, let enabled)):
+            let err: AutomationIPCError? = DispatchQueue.main.sync {
+                let store = AutomationStore.shared
+                guard let item = store.items.first(where: { $0.id == id }) else {
+                    return .notFound
+                }
+                if enabled && !store.hasPassword(item) {
+                    return .passwordRequired
+                }
+                store.setEnabled(enabled, id: id)
+                if !enabled && !item.usesLoginPassword {
+                    store.clearPassword(item)
+                }
+                return nil
+            }
+            sendLine(clientSocket, err?.rawValue ?? "OK")
+
+        case .success(.delete(let id)):
+            let err: AutomationIPCError? = DispatchQueue.main.sync {
+                let store = AutomationStore.shared
+                guard let item = store.items.first(where: { $0.id == id }) else {
+                    return .notFound
+                }
+                guard item.builtinKey == nil else {
+                    return .forbiddenBuiltin
+                }
+                store.remove(id: id)
+                return nil
+            }
+            sendLine(clientSocket, err?.rawValue ?? "OK")
+        }
     }
 
     // MARK: - Helpers

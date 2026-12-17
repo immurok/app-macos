@@ -61,7 +61,7 @@ struct AuthContextDetector {
         for item in appItems where item.submitStrategy != .appStoreWizard {
             for bundleID in item.bundleIDs where !Self.webBrowserBundles.contains(bundleID) {
                 for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
-                    if item.submitStrategy == .generic && !app.isActive { continue }
+                    if (item.submitStrategy == .generic || item.submitStrategy == .noAction) && !app.isActive { continue }
                     guard InjectionWhitelist.passesSigning(for: item, pid: app.processIdentifier, bundleID: bundleID) else { continue }
                     guard let appEl = AXAppProbe.responsiveApplication(pid: app.processIdentifier, tag: "app-scan \(bundleID)") else { continue }
                     if let hit = soleSecureFieldWithWindow(under: appEl) {
@@ -74,8 +74,7 @@ struct AuthContextDetector {
         // Path 3) 浏览器扩展条目：密码框归浏览器进程，靠"浏览器签名 + WebArea URL 属于扩展 +
         //   恰好一个 secure field"识别。扫浏览器 AX 树较重，仅遍历 enabled 的扩展条目。
         for item in extItems {
-            guard let origin = item.extensionOrigin, let frag = item.urlFragment else { continue }
-            if let hit = BrowserExtensionDetector().detect(origin: origin, urlFragment: frag) {
+            if let hit = BrowserExtensionDetector().detect(for: item) {
                 return .secureField(item: item, field: hit.field, sheet: hit.container)
             }
         }
