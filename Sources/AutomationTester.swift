@@ -211,6 +211,10 @@ final class AutomationTester: ObservableObject {
                     AuthInjector().driveAppStore(confirmSheet: sheet, secret: pw) { cont.resume(returning: $0) }
                 }
             }
+        case .passkeySignIn(let hit, let continueButton):
+            guard ImmurokSecurity.shared.hasSecret(service: hit.secretService) else { return nil }
+            LogManager.shared.log("[automation-test] passkey sign-in sheet")
+            return Task { await AutomationInjection.continuePasskeySignIn(item: hit, continueButton: continueButton) }
         case .none:
             return nil
         }
