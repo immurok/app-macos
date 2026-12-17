@@ -1,0 +1,14 @@
+name: PAM security regression tests
+on:
+  pull_request:
+  push:
+    branches: [main, "codex/pam-authentication-fix"]
+permissions:
+  contents: read
+jobs:
+  pam:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - run: make -C pam test
