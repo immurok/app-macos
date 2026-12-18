@@ -406,6 +406,8 @@
   "permission.passwords.hint": "Rellena tu contraseña de inicio de sesión con la huella al desbloquear la app Contraseñas",
   "permission.quickfill": "Relleno rápido",
   "permission.quickfill.hint": "Atajo global que abre un panel flotante para buscar y rellenar claves al instante",
+  "permission.quickfill.type": "Escribir en lugar de pegar (claves API)",
+  "permission.quickfill.type.hint": "Escribe los secretos API como pulsaciones de teclas en lugar de pegarlos desde el portapapeles. Para destinos donde pegar no funciona, como la ventana de inicio de sesión en una sesión de Compartir pantalla / VNC.",
   "permission.screen.lock": "Bloqueo de pantalla",
   "permission.screen.lock.hint": "Mantén el dedo en el sensor unos 2 s para bloquear la pantalla",
   "permission.screen.lock.sound.tip": "Sonido de bloqueo",

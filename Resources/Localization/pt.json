@@ -406,6 +406,8 @@
   "permission.passwords.hint": "Preenche sua senha de login com a impressão digital ao desbloquear o app Senhas",
   "permission.quickfill": "Preenchimento rápido",
   "permission.quickfill.hint": "Atalho global que abre um painel flutuante para buscar e preencher chaves rapidamente",
+  "permission.quickfill.type": "Digitar em vez de colar (chaves API)",
+  "permission.quickfill.type.hint": "Digita os segredos API como teclas em vez de colar pela área de transferência. Para destinos onde colar não funciona, como a janela de login em uma sessão de Compartilhamento de Tela / VNC.",
   "permission.screen.lock": "Bloqueio de tela",
   "permission.screen.lock.hint": "Mantenha o dedo no sensor por cerca de 2 s para bloquear a tela",
   "permission.screen.lock.sound.tip": "Som de bloqueio",

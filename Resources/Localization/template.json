@@ -343,6 +343,8 @@
   "permission.passwords.hint": "Auto-fill your login password with your fingerprint when unlocking the Passwords app",
   "permission.quickfill": "Quick Fill",
   "permission.quickfill.hint": "Global hotkey to open floating panel for quick key search and fill",
+  "permission.quickfill.type": "Type instead of paste (API keys)",
+  "permission.quickfill.type.hint": "Types API secrets as keystrokes instead of pasting via the clipboard. For targets where paste does not work, such as the login window in a Screen Sharing / VNC session.",
   "permission.screen.lock": "Screen Lock",
   "permission.screen.lock.hint": "Hold finger on sensor ~2s to lock screen",
   "permission.screen.lock.sound.tip": "Lock sound",
