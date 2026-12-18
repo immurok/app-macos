@@ -853,7 +853,7 @@ class QuickFillPanel {
         panel.hasShadow = true
         panel.contentView = hostingView
 
-        if let screen = NSScreen.main {
+        if let screen = NSScreen.underMouse {
             let screenFrame = screen.visibleFrame
             let x = screenFrame.midX - Self.panelWidth / 2
             let topY = screenFrame.maxY - 200
