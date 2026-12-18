@@ -396,6 +396,7 @@
   "permission.configure": "設定",
   "permission.configured": "設定済み",
   "permission.hotkey.recording": "ショートカットを押してください…",
+  "permission.hotkey.optionOnly": "Option のみ（または Option+Shift）のショートカットは、パスワード欄にフォーカスがある間は動作しません（macOS のキーロガー対策）。Control または Command を加えてください。",
   "permission.modify": "変更",
   "permission.onepassword": "1Password",
   "permission.onepassword.configure": "1Password のロック解除パスワードを設定",

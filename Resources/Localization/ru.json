@@ -396,6 +396,7 @@
   "permission.configure": "Настроить",
   "permission.configured": "Настроено",
   "permission.hotkey.recording": "Нажмите сочетание клавиш…",
+  "permission.hotkey.optionOnly": "Сочетания только с Option (или Option+Shift) не срабатывают, пока поле пароля в фокусе (защита macOS от кейлогеров). Добавьте Control или Command.",
   "permission.modify": "Изменить",
   "permission.onepassword": "1Password",
   "permission.onepassword.configure": "Задать пароль разблокировки 1Password",
