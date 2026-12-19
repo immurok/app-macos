@@ -292,11 +292,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         #if UNLOCK_DIAGNOSTICS
-        if UnlockDiagnostics.shared.active {
+        // BLEManager delivers both verified match callbacks on DispatchQueue.main.
+        let handled = MainActor.assumeIsolated {
+            guard UnlockDiagnostics.shared.active else { return false }
             lastAuthFlowAt = Date()
             UnlockDiagnostics.shared.match(self)
-            return
+            return true
         }
+        if handled { return }
         #endif
 
         // Check if screen is locked
@@ -725,7 +728,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         #if UNLOCK_DIAGNOSTICS
-        guard !UnlockDiagnostics.shared.active else { return }
+        guard !MainActor.assumeIsolated({ UnlockDiagnostics.shared.active }) else { return }
         #endif
         let typedAt = CFAbsoluteTimeGetCurrent()
         fakeKeyStrokes(password)
@@ -1194,9 +1197,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     #if UNLOCK_DIAGNOSTICS
     // Marker trials never load the password. Verification is a single, PID-bound
     // submission with fresh focus checks, independent of the normal retry loop.
+    @MainActor
     func postDiagnosticEvent(_ strategy: UnlockTrial, pid: pid_t, verify: Bool) -> String? {
         let started = ProcessInfo.processInfo.systemUptime
-        func rejection() -> String? {
+        @MainActor func rejection() -> String? {
             guard UnlockDiagnostics.shared.active, UnlockDiagnostics.shared.phase == .locked,
                   BLEManager.shared.isDeviceVerified, LockProbe.locked == true else { return "session changed" }
             if hasPhysicalModifiersDown() { return "modifier held" }

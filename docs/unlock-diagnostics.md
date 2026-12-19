@@ -4,7 +4,7 @@
 
 ## 获取诊断版
 
-GitHub Release `v1.6.19-alpha.1` 的安装包启用诊断向导。此版本包含 App、CLI 和 PAM 组件。测试前请确认受管设备允许安装，测试后可重新安装正式版。源码测试可使用 `swift test --build-system native -Xswiftc -DUNLOCK_DIAGNOSTICS --filter UnlockPlanTests`。
+GitHub Release `v1.6.19-alpha.2` 的安装包启用诊断向导。此版本包含 App、CLI 和 PAM 组件。测试前请确认受管设备允许安装，测试后可重新安装正式版。源码测试可使用 `swift test --build-system native -Xswiftc -DUNLOCK_DIAGNOSTICS --filter UnlockPlanTests`。
 
 ## 发给测试者的操作说明
 

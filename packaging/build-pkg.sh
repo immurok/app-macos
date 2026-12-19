@@ -83,7 +83,7 @@ log_step "Building universal binaries (arm64 + x86_64)"
 # build-deploy.sh 一样钉死 native 后端。
 build_args=(-c release --build-system native)
 # Issue #13 diagnostic build only. Never enable experimental input for stable releases.
-if [[ "$VERSION" == "1.6.19-alpha.1" ]]; then
+if [[ "$VERSION" == "1.6.19-alpha.2" ]]; then
     log_info "Testing and enabling lock screen diagnostics for $VERSION"
     swift test --build-system native -Xswiftc -DUNLOCK_DIAGNOSTICS --filter UnlockPlanTests
     build_args+=(-Xswiftc -DUNLOCK_DIAGNOSTICS)
