@@ -81,8 +81,15 @@ log_step "Building universal binaries (arm64 + x86_64)"
 # Swift 6.4 起默认 build system 是 swiftbuild，产物落在 .build/out/ 而不是
 # .build/<arch>-apple-macosx/release/，下面的 lipo 会拿到陈旧二进制。和
 # build-deploy.sh 一样钉死 native 后端。
-swift build -c release --arch arm64 --build-system native
-swift build -c release --arch x86_64 --build-system native
+build_args=(-c release --build-system native)
+# Issue #13 diagnostic build only. Never enable experimental input for stable releases.
+if [[ "$VERSION" == "1.6.19-alpha.1" ]]; then
+    log_info "Testing and enabling lock screen diagnostics for $VERSION"
+    swift test --build-system native -Xswiftc -DUNLOCK_DIAGNOSTICS --filter UnlockPlanTests
+    build_args+=(-Xswiftc -DUNLOCK_DIAGNOSTICS)
+fi
+swift build "${build_args[@]}" --arch arm64
+swift build "${build_args[@]}" --arch x86_64
 mkdir -p .build/universal/release
 lipo -create -output .build/universal/release/immurokApp \
     .build/arm64-apple-macosx/release/immurokApp \

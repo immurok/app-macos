@@ -2871,6 +2871,9 @@ struct StatusSectionView: View {
 // MARK: - About Tab
 
 struct AboutTabView: View {
+    #if UNLOCK_DIAGNOSTICS
+    @State private var showUnlockDiagnostics = false
+    #endif
     @ObservedObject var viewModel: AppViewModel
     @ObservedObject var setupManager: SetupManager
     @ObservedObject var localization = LocalizationManager.shared
@@ -2983,6 +2986,10 @@ struct AboutTabView: View {
 
                 // Right side: Clear log（仅日志视图）+ Status/Log 切换 + Uninstall
                 if showLogs {
+                    #if UNLOCK_DIAGNOSTICS
+                    Button("Unlock diagnostics…") { showUnlockDiagnostics = true }
+                        .sheet(isPresented: $showUnlockDiagnostics) { UnlockDiagnosticView() }
+                    #endif
                     Button {
                         logManager.clear()
                     } label: {

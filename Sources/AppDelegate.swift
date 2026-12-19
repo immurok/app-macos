@@ -47,6 +47,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil, queue: .main
         ) { [weak self] _ in
             self?.lastScreenUnlockedAt = CFAbsoluteTimeGetCurrent()
+            #if UNLOCK_DIAGNOSTICS
+            Task { @MainActor in UnlockDiagnostics.shared.unlocked() }
+            #endif
         }
         // Ignore SIGPIPE process-wide. Without this, send() on a Unix socket
         // whose peer has just closed (e.g. ota-update.py interrupted with
@@ -287,6 +290,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             pamSocketServer?.approvePendingRequest()
             return
         }
+
+        #if UNLOCK_DIAGNOSTICS
+        if UnlockDiagnostics.shared.active {
+            lastAuthFlowAt = Date()
+            UnlockDiagnostics.shared.match(self)
+            return
+        }
+        #endif
 
         // Check if screen is locked
         if isScreenLocked() {
@@ -713,10 +724,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
+        #if UNLOCK_DIAGNOSTICS
+        guard !UnlockDiagnostics.shared.active else { return }
+        #endif
         let typedAt = CFAbsoluteTimeGetCurrent()
         fakeKeyStrokes(password)
         let ms2 = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
-        Task { @MainActor in LogManager.shared.log("Password entered +\(ms2)ms") }
+        Task { @MainActor in LogManager.shared.log("Password keystrokes attempted +\(ms2)ms") }
 
         // Verify unlock after 2s: check lock screen window (not session state,
         // which updates slower). If loginwindow is gone, unlock succeeded.
@@ -743,6 +757,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     return
                 }
                 Task { @MainActor in LogManager.shared.log("Still locked, retrying") }
+                #if UNLOCK_DIAGNOSTICS
+                guard !UnlockDiagnostics.shared.active else { return }
+                #endif
                 self.fakeKeyStrokes(password)
                 // 重试后再验一次。两次都没开 = 这一轮解锁失败——只写日志
                 // 用户永远不会知道是「存储的密码不对」，必须计数并出声。
@@ -1173,6 +1190,65 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Keyboard Simulation
+
+    #if UNLOCK_DIAGNOSTICS
+    // Marker trials never load the password. Verification is a single, PID-bound
+    // submission with fresh focus checks, independent of the normal retry loop.
+    func postDiagnosticEvent(_ strategy: UnlockTrial, pid: pid_t, verify: Bool) -> String? {
+        let started = ProcessInfo.processInfo.systemUptime
+        func rejection() -> String? {
+            guard UnlockDiagnostics.shared.active, UnlockDiagnostics.shared.phase == .locked,
+                  BLEManager.shared.isDeviceVerified, LockProbe.locked == true else { return "session changed" }
+            if hasPhysicalModifiersDown() { return "modifier held" }
+            if isDisplayAsleep() { return "display asleep" }
+            if isAppleWatchAuthInProgress() { return "watch prompt active" }
+            if pamSocketServer?.hasPendingRequest() == true { return "pending PAM request" }
+            let probe = LockProbe()
+            if let reason = probe.rejection(password: verify, activate: strategy.activate) { return reason }
+            guard probe.front?.processIdentifier == pid else { return "target changed" }
+            return ProcessInfo.processInfo.systemUptime - started < 1.5 ? nil : "event deadline passed"
+        }
+        if let reason = rejection() { return reason }
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return "event source unavailable" }
+        let key = CGKeyCode(strategy == .D ? kVK_ANSI_A : kVK_Space)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return "event creation failed" }
+        down.flags = []
+        up.flags = []
+        if !verify {
+            if strategy != .D {
+                var letter: UniChar = 97
+                down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &letter)
+            }
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            return nil
+        }
+        guard strategy != .D, UserDefaults.standard.bool(forKey: "immurok.screenUnlockEnabled"),
+              !UserDefaults.standard.bool(forKey: "immurok.autoUnlockSuspended"),
+              let password = ImmurokSecurity.shared.loadPassword(), !password.isEmpty,
+              let enter = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Return), keyDown: true),
+              let release = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Return), keyDown: false)
+        else { return "unlock disabled, suspended, or password/Return unavailable" }
+        // Keep the same Unicode chunk size as the regular unlock path.
+        let units = Array(password.utf16)
+        for i in stride(from: 0, to: units.count, by: 20) {
+            if let reason = rejection() { return reason }
+            units.withUnsafeBufferPointer { buffer in
+                down.keyboardSetUnicodeString(stringLength: min(20, units.count - i),
+                                              unicodeString: buffer.baseAddress!.advanced(by: i))
+            }
+            down.postToPid(pid)
+            up.postToPid(pid)
+        }
+        if let reason = rejection() { return reason }
+        enter.flags = []
+        release.flags = []
+        enter.postToPid(pid)
+        release.postToPid(pid)
+        return nil
+    }
+    #endif
 
     private func fakeKeyStrokes(_ string: String) {
         let src = CGEventSource(stateID: .hidSystemState)
