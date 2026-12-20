@@ -130,23 +130,76 @@ struct AuthContextDetector {
             guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
                   let windows = windowsRef as? [AXUIElement], !windows.isEmpty else { continue }
             for window in windows {
-                guard let ui = children(of: window).first(where: { identifier(of: $0) == "authentication_ui" }) else { continue }
+                // 通常是窗口直接子节点；Watch 变体等新版界面可能多包一层，故有界下钻。
+                guard let ui = findDescendant(of: window, maxDepth: 3, where: { identifier(of: $0) == "authentication_ui" }) else { continue }
                 // 确有认证框才做签名校验（coreautha 常驻但平时无窗口，避免每次触摸都验签）。
                 guard InjectionWhitelist.processSatisfies(pid: pid, bundleID: bundleID, signing: .applePlatform) else { return .untrusted }
-                let kids = children(of: ui)
-                if let field = kids.first(where: { subrole(of: $0) == (kAXSecureTextFieldSubrole as String) }) {
-                    return .ready(field: field, window: window)
+                // 先按直接子节点判定（原 Touch ID 规则的实测结构，行为不变），认不出再看有界展开后的子树。
+                for elements in [children(of: ui), flattenedDescendants(of: ui, maxDepth: 3)] {
+                    let nodes = elements.map(nodeInfo)
+                    switch LocalAuthPageClassifier.classify(nodes) {
+                    case .passwordPage:
+                        if let field = elements.first(where: { subrole(of: $0) == (kAXSecureTextFieldSubrole as String) || role(of: $0) == "AXSecureTextField" }) {
+                            return .ready(field: field, window: window)
+                        }
+                    case .biometricPage(let i):
+                        // Touch ID 页或 Apple Watch 页：按「使用密码…」切到密码页。
+                        return .touchID(usePasswordButton: elements[i])
+                    case .unknown:
+                        continue
+                    }
                 }
-                // Touch ID 页：touchid 图标 + 恰好两个按钮 [使用密码…, 取消]（实测子节点顺序）。
-                // 只有一个按钮 = 该请求不允许密码回退（仅生物识别），不处理。
-                let buttons = kids.filter { role(of: $0) == "AXButton" }
-                if buttons.count == 2,
-                   kids.contains(where: { role(of: $0) == "AXImage" && identifier(of: $0) == "touchid" }) {
-                    return .touchID(usePasswordButton: buttons[0])
-                }
+                // 未识别的变体：记一份结构摘要（role/subrole/identifier/按钮标题，不含任何字段值）便于补规则。
+                let summary = flattenedDescendants(of: ui, maxDepth: 3).map(nodeInfo)
+                    .map { "\($0.role ?? "?")\($0.subrole.map { "/" + $0 } ?? "")\($0.identifier.map { "#" + $0 } ?? "")\($0.role == "AXButton" ? "'" + ($0.title ?? "") + "'" : "")" }
+                    .joined(separator: " ")
+                Task { @MainActor in LogManager.shared.log("[localauth] unrecognised page: \(summary)") }
             }
         }
         return .notPresent
+    }
+
+    /// 按钮标题；SwiftUI 按钮常把文案放在 AXDescription 而 AXTitle 为空，故回退。
+    private func title(of el: AXUIElement) -> String? {
+        for attr in [kAXTitleAttribute, kAXDescriptionAttribute] {
+            var ref: CFTypeRef?
+            AXUIElementCopyAttributeValue(el, attr as CFString, &ref)
+            if let t = ref as? String, !t.isEmpty { return t }
+        }
+        return nil
+    }
+
+    /// 只取结构与按钮标题；刻意不读 kAXValueAttribute（避免触碰密码框内容）。
+    private func nodeInfo(_ el: AXUIElement) -> LocalAuthNodeInfo {
+        let r = role(of: el)
+        return LocalAuthNodeInfo(role: r, subrole: subrole(of: el), identifier: identifier(of: el),
+                                 title: r == "AXButton" ? title(of: el) : nil)
+    }
+
+    private func findDescendant(of el: AXUIElement, maxDepth: Int, where match: (AXUIElement) -> Bool) -> AXUIElement? {
+        guard maxDepth > 0 else { return nil }
+        let kids = children(of: el)
+        if let hit = kids.first(where: match) { return hit }
+        for kid in kids {
+            if let hit = findDescendant(of: kid, maxDepth: maxDepth - 1, where: match) { return hit }
+        }
+        return nil
+    }
+
+    /// 有界先序展开（不下钻按钮/密码框内部，节点上限 200）。
+    private func flattenedDescendants(of el: AXUIElement, maxDepth: Int) -> [AXUIElement] {
+        var out: [AXUIElement] = []
+        func rec(_ node: AXUIElement, _ depth: Int) {
+            guard depth < maxDepth, out.count < 200 else { return }
+            for kid in children(of: node) {
+                out.append(kid)
+                let r = role(of: kid)
+                if r == "AXButton" || r == "AXSecureTextField" || subrole(of: kid) == (kAXSecureTextFieldSubrole as String) { continue }
+                rec(kid, depth + 1)
+            }
+        }
+        rec(el, 0)
+        return out
     }
 
     private func identifier(of el: AXUIElement) -> String? {
