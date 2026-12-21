@@ -11,6 +11,10 @@ enum AutomationInjection {
     static func injectSecret(item: AutomationItem, field: AXUIElement, sheet: AXUIElement) -> Bool {
         guard let pw = ImmurokSecurity.shared.loadSecret(service: item.secretService) else { return false }
         LogManager.shared.log("[inject] secure field (\(item.name)) strategy=\(item.submitStrategy)")
+        let isWeb = (item.submitStrategy == .rightArrow || item.submitStrategy == .belowButton)
+        // 1Password 8.12.50 起一到前台就弹系统 Touch ID 框（coreautha，带「使用 Mac 密码…」），
+        // 它抢走键盘焦点。框在场时交给系统框流程：填 Mac 登录密码，不往 App 里写。
+        if isWeb, handOffToLocalAuth(reason: item.name) { return true }
         let injector = AuthInjector()
         injector.focus(field)
         // 注入前记下置灰的按钮：注入后变可用的那个就是提交键（见 AuthInjector.submit）。
@@ -18,13 +22,64 @@ enum AutomationInjection {
         injector.inject(pw, into: field)
         // rightArrow(1Password) / belowButton(Bitwarden) 是 Chromium 网页表单：需专用提交
         //（鼠标点击解锁按钮，SEI 拦回车、AXPress 空操作）+ 稍长延时；Apple 原生框走通用 submit。
-        let isWeb = (item.submitStrategy == .rightArrow || item.submitStrategy == .belowButton)
         DispatchQueue.main.asyncAfter(deadline: .now() + (isWeb ? 0.3 : 0.15)) {
+            // 1Password 8.12.50 起忽略 kAXValue 写入（返回成功、框仍为空、解锁键仍是「Unlock using Touch ID」），
+            // 但它一到前台就弹系统 Touch ID 框（coreautha）。所以：读回为空 → 把 App 调到前台，
+            // 等最多 1.5s 让框出现，交给系统框流程填 Mac 登录密码。框没出现就放弃，不点任何按钮。
+            if isWeb, injector.characterCount(of: field) == 0 {
+                guard injector.bringToFront(owning: field) != nil else {
+                    LogManager.shared.log("[inject] \(item.name): value write ignored, app could not be brought to front → skip")
+                    return
+                }
+                @MainActor func awaitSystemPrompt(_ attempt: Int) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        if handOffToLocalAuth(reason: item.name) { return }
+                        if attempt < 14 { awaitSystemPrompt(attempt + 1); return }
+                        LogManager.shared.log("[inject] \(item.name): value write ignored and no system Touch ID prompt appeared → skip")
+                    }
+                }
+                awaitSystemPrompt(0)
+                return
+            }
             switch item.submitStrategy {
             case .rightArrow:  injector.submitOnePassword(field: field, container: sheet)
             case .belowButton: injector.submitBitwarden(field: field, container: sheet)
             default:           injector.submit(container: sheet, field: field, armedCandidates: armed)
             }
+        }
+        return true
+    }
+
+    /// 系统 LocalAuthentication 框（coreautha）在场时代为处理：Touch ID 页按「使用密码…」后等密码页，
+    /// 密码页直接填 Mac 登录密码并提交。需「Touch ID auto-fill」内置条目开启且存有登录密码。
+    /// 框在场就返回 true（即使因条目关闭/无密码而跳过），调用方不再往 App 里输入。
+    @MainActor @discardableResult
+    static func handOffToLocalAuth(reason: String) -> Bool {
+        let dialog = AuthContextDetector().localAuthDialog()
+        switch dialog {
+        case .notPresent: return false
+        case .untrusted:
+            LogManager.shared.log("[inject] \(reason): system auth prompt failed signing check → skip")
+            return true
+        default: break
+        }
+        guard AutomationStore.shared.enabledItems().contains(where: { $0.isTouchIDAutoFill }) else {
+            LogManager.shared.log("[inject] \(reason): system Touch ID prompt, but Touch ID auto-fill is disabled → skip")
+            return true
+        }
+        guard let pw = ImmurokSecurity.shared.loadPassword() else {
+            LogManager.shared.log("[inject] \(reason): system Touch ID prompt, no stored login password → skip")
+            return true
+        }
+        switch dialog {
+        case .ready(let field, let window):
+            LogManager.shared.log("[inject] \(reason): system password prompt → fill Mac login password")
+            injectLocalAuthPassword(pw, field: field, window: window)
+        case .touchID(let button):
+            let err = AXUIElementPerformAction(button, kAXPressAction as CFString)
+            LogManager.shared.log("[inject] \(reason): system Touch ID prompt → press 'Use Password…' (AXError=\(err.rawValue))")
+            if err == .success { awaitLocalAuthPasswordField(pw) { _ in } }
+        default: break
         }
         return true
     }

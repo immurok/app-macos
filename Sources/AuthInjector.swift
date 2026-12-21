@@ -241,6 +241,45 @@ struct AuthInjector {
         Task { @MainActor in LogManager.shared.log("[inject] " + s) }
     }
 
+    /// 密码框里现有的字符数；读不到返回 nil。
+    func characterCount(of field: AXUIElement) -> Int? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(field, kAXNumberOfCharactersAttribute as CFString, &v) == .success else { return nil }
+        return v as? Int
+    }
+
+    /// 把 `field` 所属 App 调到最前（AXFrontmost + activate，最多等 0.6s，再给 0.3s 让窗口就绪）。
+    /// 后台 agent 调 activate() 常被系统忽略，所以同时设 AXFrontmost。
+    /// 返回该 App 的 pid；调不到最前返回 nil。前台用 AX 实时查询（见 livePID）。
+    func bringToFront(owning field: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(field, &pid) == .success, let app = NSRunningApplication(processIdentifier: pid) else {
+            logLine("bringToFront: no owner app"); return nil
+        }
+        if Self.livePID() != pid {
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            app.activate()
+            for _ in 0..<12 where Self.livePID() != pid { usleep(50_000) }
+            usleep(300_000)   // 刚切到前台的 Electron 窗口要一会儿才就绪
+        }
+        guard Self.livePID() == pid else {
+            logLine("bringToFront: could not bring \(app.bundleIdentifier ?? "?") to front (front pid=\(Self.livePID().map(String.init) ?? "nil"))")
+            return nil
+        }
+        return pid
+    }
+
+    /// 当前前台 App 的 pid，经 AX 系统级 AXFocusedApplication 实时查询。不用 NSWorkspace.frontmostApplication：
+    /// 它靠本进程主线程 runloop 更新，在主线程上等待时不会变。
+    static func livePID() -> pid_t? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &v) == .success,
+              let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        var pid: pid_t = 0
+        return AXUIElementGetPid(v as! AXUIElement, &pid) == .success ? pid : nil
+    }
+
     /// 合成 Return 键（虚拟键 0x24）。secure field 上可能被 Secure Event Input 拦，仅作最后兜底。
     @discardableResult
     private func pressReturnKey() -> Bool {
