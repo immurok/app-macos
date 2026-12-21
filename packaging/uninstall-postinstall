@@ -1,6 +1,10 @@
 #!/bin/bash
 set -e
 
+# Build-time constant: render-uninstaller.sh fixes this inside the signed package.
+# Do not read environment variables or /tmp markers to choose cleanup policy.
+KEEP_USER_DATA=0
+
 # uninstall-postinstall — 以 root 经 system_installd 运行（immurok_uninstall.pkg）。
 # 自包含于 app-macos/ 下（旧版见 scripts/pam-pkg/uninstall-postinstall）。
 #
@@ -124,25 +128,34 @@ rm -rf "$BACKUP"
 # 有行引用而 App 不在时它连不上 socket 立刻失败，认证回退到密码。
 # 所以宁可留一个文件，也不给"引用悬空"留任何路径。重装会覆盖它。
 rm -f "$R/usr/local/bin/imk"
-rm -rf "$R/etc/immurok/pam"
+if [ "$KEEP_USER_DATA" -eq 0 ]; then
+    rm -rf "$R/etc/immurok/pam"
+fi
 rmdir "$R/etc/immurok" 2>/dev/null || true
 rm -f "$R/var/log/immurok-pam.log"
 
 # Step 5 在最后（Step 11）：App 包必须等 App 自己清完 Keychain 并退出之后才能删。
 
 # Step 6: Remove user data directory
-rm -rf "$REAL_HOME/.immurok"
+if [ "$KEEP_USER_DATA" -eq 0 ]; then
+    rm -rf "$REAL_HOME/.immurok"
+fi
 
 if [ -z "$R" ]; then
     # Step 7: Remove legacy Keychain entry (current entries are cleared by the App itself)
-    sudo -u "$REAL_USER" security delete-generic-password -s "com.katsu.immurok" -a "unlock-password" 2>/dev/null || true
+    if [ "$KEEP_USER_DATA" -eq 0 ]; then
+        sudo -u "$REAL_USER" security delete-generic-password -s "com.katsu.immurok" -a "unlock-password" 2>/dev/null || true
+    fi
 
     # Step 8: Remove UserDefaults
-    sudo -u "$REAL_USER" defaults delete com.immurok.app 2>/dev/null || true
+    if [ "$KEEP_USER_DATA" -eq 0 ]; then
+        sudo -u "$REAL_USER" defaults delete com.immurok.app 2>/dev/null || true
+    fi
 
     # Step 9: Clean up pkg receipts
     pkgutil --forget com.immurok.pkg 2>/dev/null || true
     pkgutil --forget com.immurok.uninstall 2>/dev/null || true
+    pkgutil --forget com.immurok.preserve-uninstall 2>/dev/null || true
     # Legacy receipt identifiers
     pkgutil --forget com.katsu.immurok 2>/dev/null || true
     pkgutil --forget com.katsu.immurok.uninstall 2>/dev/null || true
