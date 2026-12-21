@@ -2629,24 +2629,33 @@ struct PermissionsTabView: View {
 struct HotkeyRecorderButton: View {
     @State private var isRecording = false
     @State private var displayText = GlobalHotKey.currentDisplayString
+    @State private var optionOnly = GlobalHotKey.isOptionOnly(GlobalHotKey.storedModifiers)
     @State private var localMonitor: Any?
 
     var body: some View {
-        Button(action: { startRecording() }) {
-            Text(isRecording ? "permission.hotkey.recording".localized : displayText)
-                .font(.system(size: 12, design: .rounded))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isRecording ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isRecording ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: 1)
-                )
+        HStack(spacing: 6) {
+            if optionOnly && !isRecording {
+                // macOS blocks Option-only hotkeys while a password field has focus.
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundColor(.orange)
+                    .help("permission.hotkey.optionOnly".localized)
+            }
+            Button(action: { startRecording() }) {
+                Text(isRecording ? "permission.hotkey.recording".localized : displayText)
+                    .font(.system(size: 12, design: .rounded))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(isRecording ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.12))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(isRecording ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
     }
 
     private func startRecording() {
@@ -2668,6 +2677,7 @@ struct HotkeyRecorderButton: View {
             UserDefaults.standard.set(Int(mods.rawValue), forKey: GlobalHotKey.modifiersKey)
 
             displayText = GlobalHotKey.displayString(keyCode: event.keyCode, modifiers: mods)
+            optionOnly = GlobalHotKey.isOptionOnly(mods)
             stopRecording()
 
             // Notify AppDelegate to re-register

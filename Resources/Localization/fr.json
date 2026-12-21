@@ -396,6 +396,7 @@
   "permission.configure": "Configurer",
   "permission.configured": "Configuré",
   "permission.hotkey.recording": "Appuyez sur le raccourci…",
+  "permission.hotkey.optionOnly": "Les raccourcis avec seulement Option (ou Option+Maj) ne se déclenchent pas lorsqu'un champ de mot de passe a le focus (règle anti-keylogger de macOS). Ajoutez Contrôle ou Commande.",
   "permission.modify": "Modifier",
   "permission.onepassword": "1Password",
   "permission.onepassword.configure": "Définir le mot de passe de déverrouillage 1Password",

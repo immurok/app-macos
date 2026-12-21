@@ -333,6 +333,7 @@
   "permission.configure": "Configure",
   "permission.configured": "Configured",
   "permission.hotkey.recording": "Press shortcut…",
+  "permission.hotkey.optionOnly": "Shortcuts with only Option (or Option+Shift) do not fire while a password field has focus (macOS anti-keylogging rule). Add Control or Command.",
   "permission.modify": "Modify",
   "permission.onepassword": "1Password",
   "permission.onepassword.configure": "Set 1Password unlock password",

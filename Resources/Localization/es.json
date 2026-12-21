@@ -396,6 +396,7 @@
   "permission.configure": "Configurar",
   "permission.configured": "Configurado",
   "permission.hotkey.recording": "Pulsa el atajo…",
+  "permission.hotkey.optionOnly": "Los atajos solo con Opción (u Opción+Mayús) no funcionan mientras un campo de contraseña tiene el foco (regla antikeylogger de macOS). Añade Control o Comando.",
   "permission.modify": "Modificar",
   "permission.onepassword": "1Password",
   "permission.onepassword.configure": "Definir la contraseña de desbloqueo de 1Password",
