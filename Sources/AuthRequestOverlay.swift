@@ -193,7 +193,7 @@ final class AuthRequestOverlay {
 
     private func positionPanelAtTopCenter() {
         guard let panel = panel else { return }
-        guard let screen = NSScreen.main else { return }
+        guard let screen = NSScreen.underMouse else { return }
         let visible = screen.visibleFrame
         let size = panel.frame.size
         let x = visible.midX - size.width / 2
