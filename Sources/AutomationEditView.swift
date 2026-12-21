@@ -29,6 +29,7 @@ struct AutomationEditView: View {
 
             Picker("automation.submitStrategy".localized, selection: $item.submitStrategy) {
                 Text("automation.strategy.generic".localized).tag(SubmitStrategy.generic)
+                Text("automation.strategy.noAction".localized).tag(SubmitStrategy.noAction)
                 Text("automation.strategy.rightArrow".localized).tag(SubmitStrategy.rightArrow)
                 Text("automation.strategy.belowButton".localized).tag(SubmitStrategy.belowButton)
                 Text("automation.strategy.appStoreWizard".localized).tag(SubmitStrategy.appStoreWizard)

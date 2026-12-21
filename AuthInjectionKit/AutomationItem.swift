@@ -4,6 +4,7 @@ public enum TargetKind: String, Codable { case app, browserExtension }
 
 public enum SubmitStrategy: String, Codable {
     case generic        // Apple 原生框：AXDefaultButton / 几何主按钮 / Return
+    case noAction       // 仅填充密码，不自动提交或按回车（如钥匙串访问按需选「允许」/「始终允许」）
     case rightArrow     // 1Password：密码框右侧同行箭头，合成鼠标点击
     case belowButton    // Bitwarden：密码框正下方整宽按钮，合成鼠标点击
     case appStoreWizard // App Store：Install→等密码页→注入→提交
@@ -73,6 +74,26 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
     public static let softwareUpdateBuiltinKey = "softwareupdate"
 
     public func matches(bundleID: String) -> Bool { bundleIDs.contains(bundleID) }
+
+    /// Resolves host browser `(bundleID, SigningRequirement)` pairs for `.browserExtension` items.
+    /// Respects explicit custom Developer ID signing on user-captured browsers (e.g. Crest) while
+    /// preserving built-in Team IDs for default Chromium browsers whose signing field is `.applePlatform`.
+    public func resolvedBrowserExtensionTargets(
+        defaultBrowsers: [String: String]
+    ) -> [(bundleID: String, signing: SigningRequirement)] {
+        guard !bundleIDs.isEmpty else {
+            return defaultBrowsers.map { ($0.key, .developerID(teamID: $0.value)) }
+        }
+        return bundleIDs.compactMap { bundle in
+            if case .developerID = signing {
+                return (bundle, signing)
+            }
+            if let teamID = defaultBrowsers[bundle] {
+                return (bundle, .developerID(teamID: teamID))
+            }
+            return nil
+        }
+    }
 
     /// bundleIDs 非空且每个都能通过身份校验（防 requirement 串注入）。
     public var isValid: Bool {
