@@ -406,6 +406,8 @@
   "permission.passwords.hint": "Saisit votre mot de passe de session avec votre empreinte au déverrouillage de l’app Mots de passe",
   "permission.quickfill": "Remplissage rapide",
   "permission.quickfill.hint": "Raccourci global ouvrant un panneau flottant pour rechercher et remplir une clé rapidement",
+  "permission.quickfill.type": "Taper au lieu de coller (clés API)",
+  "permission.quickfill.type.hint": "Saisit les secrets API sous forme de frappes clavier au lieu de les coller via le presse-papiers. Pour les cibles où le collage ne fonctionne pas, comme la fenêtre de connexion d'une session Partage d'écran / VNC.",
   "permission.screen.lock": "Verrouillage de l’écran",
   "permission.screen.lock.hint": "Maintenez le doigt sur le capteur environ 2 s pour verrouiller l’écran",
   "permission.screen.lock.sound.tip": "Son de verrouillage",

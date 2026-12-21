@@ -406,6 +406,8 @@
   "permission.passwords.hint": "Anmeldepasswort beim Entsperren der App „Passwörter“ per Fingerabdruck automatisch ausfüllen",
   "permission.quickfill": "Schnellausfüllen",
   "permission.quickfill.hint": "Globales Tastenkürzel öffnet ein schwebendes Fenster zum schnellen Suchen und Ausfüllen von Schlüsseln",
+  "permission.quickfill.type": "Tippen statt Einfügen (API-Schlüssel)",
+  "permission.quickfill.type.hint": "Gibt API-Geheimnisse als Tastenanschläge ein statt über die Zwischenablage. Für Ziele, in denen Einfügen nicht funktioniert, etwa das Anmeldefenster in einer Bildschirmfreigabe-/VNC-Sitzung.",
   "permission.screen.lock": "Bildschirm sperren",
   "permission.screen.lock.hint": "Finger etwa 2 s auf dem Sensor halten, um den Bildschirm zu sperren",
   "permission.screen.lock.sound.tip": "Sperrton",
