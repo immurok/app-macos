@@ -74,16 +74,12 @@ mkdir -p "$DIST_DIR"
 #    (matches build-deploy.sh: CLT-friendly, no full Xcode needed).
 # ---------------------------------------------------------------------------
 log_step "Building universal binaries (arm64 + x86_64)"
-# imk 没有 Info.plist 可以事后 stamp，版本号是编译进去的常量 —— 必须在
-# swift build 之前用本次发布的版本覆盖掉仓库里的值，否则 pkg 里的 imk
-# 会报上一次本地构建的版本。
+# Compile the release version into imk before building. It has no Info.plist to stamp later.
 "$PKG_DIR/sync-cli-version.sh" "$VERSION"
-# Swift 6.4 起默认 build system 是 swiftbuild，产物落在 .build/out/ 而不是
-# .build/<arch>-apple-macosx/release/，下面的 lipo 会拿到陈旧二进制。和
-# build-deploy.sh 一样钉死 native 后端。
+# Keep native per-architecture output paths so lipo cannot pick up stale binaries.
 build_args=(-c release --build-system native)
 # Issue #13 diagnostic build only. Never enable experimental input for stable releases.
-if [[ "$VERSION" == "1.6.19-alpha.2" ]]; then
+if [[ "$VERSION" == "1.6.19-alpha.3" ]]; then
     log_info "Testing and enabling lock screen diagnostics for $VERSION"
     swift test --build-system native -Xswiftc -DUNLOCK_DIAGNOSTICS --filter UnlockPlanTests
     build_args+=(-Xswiftc -DUNLOCK_DIAGNOSTICS)
@@ -196,9 +192,8 @@ mkdir -p "$WORK/payload/usr/local/lib/pam"
 cp pam/pam_immurok.so "$WORK/payload/usr/local/lib/pam/pam_immurok.so"
 chmod 644 "$WORK/payload/usr/local/lib/pam/pam_immurok.so"
 
-# 卸载包在 App 包外再放一份。用户把 immurok.app 拖进废纸篓后，App 包里那份跟着
-# 没了，而 /etc/pam.d 的行和模块还在；这时 `brew uninstall`（或手动卸载）仍要
-# 有卸载包可跑，才能按"先撤 pam.d 行、再删模块"的顺序收场。cask 优先用这一份。
+# Keep an external uninstaller so removing the app first still allows the cask
+# to remove PAM configuration entries before deleting the module.
 mkdir -p "$WORK/payload/Library/Application Support/immurok"
 cp "$BUNDLE/Contents/Resources/immurok_uninstall.pkg" \
     "$WORK/payload/Library/Application Support/immurok/immurok_uninstall.pkg"
@@ -207,8 +202,7 @@ chmod 644 "$WORK/payload/Library/Application Support/immurok/immurok_uninstall.p
 # Disable bundle relocation (else Installer may target an existing copy
 # elsewhere instead of /Applications).
 pkgbuild --analyze --root "$WORK/payload" "$WORK/component.plist"
-# macOS 26 的 pkgbuild --analyze 不再默认写出 BundleIsRelocatable，只 Set 会
-# 因为「键不存在」失败并被 set -e 打断；先 Set 不成再 Add。
+# On macOS 26, pkgbuild may omit BundleIsRelocatable. Add it if Set fails.
 /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$WORK/component.plist" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$WORK/component.plist"
 

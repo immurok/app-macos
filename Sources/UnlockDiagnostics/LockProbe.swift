@@ -14,7 +14,11 @@ struct LockProbe {
         return (session?["CGSSessionScreenIsLocked"] ?? session?["ScreenIsLocked"]) as? Bool
     }
 
-    static func environment() -> String {
+    static var access: UnlockAccess {
+        UnlockAccess(ax: AXIsProcessTrusted(), post: CGPreflightPostEventAccess())
+    }
+
+    static func environment(_ access: UnlockAccess) -> String {
         var size = 0
         var model = "unknown"
         if sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0 {
@@ -33,7 +37,8 @@ struct LockProbe {
             let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
             if id.hasPrefix("com.apple.keylayout.") { keyboard = id }
         }
-        return "\(ProcessInfo.processInfo.operatingSystemVersionString) model=\(model) app=\(app) fw=\(fw) displays=\(NSScreen.screens.count) external=\(external) keyboard=\(keyboard) AX=\(AXIsProcessTrusted()) post=\(CGPreflightPostEventAccess())"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(ProcessInfo.processInfo.operatingSystemVersionString) model=\(model) app=\(app) build=\(build) fw=\(fw) displays=\(NSScreen.screens.count) external=\(external) keyboard=\(keyboard) AX=\(access.ax) post=\(access.post)"
     }
 
     let front = NSWorkspace.shared.frontmostApplication
@@ -108,8 +113,7 @@ struct LockProbe {
                 return app.bundleIdentifier == Self.login && Self.trusted(app)
             }) else { return "no visible window owned by target" }
         }
-        guard AXIsProcessTrusted() else { return "accessibility unavailable" }
-        guard CGPreflightPostEventAccess() else { return "event posting unavailable" }
+        if let blocker = Self.access.blocker { return blocker }
         guard UnlockPlan.focusAllowsInput(password: password, front: pid, active: active, owner: owner, secure: secure)
         else { return password && !secure ? "secure field unavailable" : "AX owner mismatch" }
         guard Self.locked == true, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid

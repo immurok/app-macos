@@ -2,9 +2,9 @@
 import Foundation
 
 enum UnlockTrial: String, Codable {
-    case manual, focus, A, B, C, D, E, verify
+    case manual, baseline, focus, A, B, C, D, E, directed, verify
 
-    var activate: Bool { self == .focus || self == .A || self == .E }
+    var activate: Bool { self == .baseline || self == .focus || self == .A || self == .E }
     var delay: Double {
         switch self {
         case .C, .D: return 0.3
@@ -12,10 +12,22 @@ enum UnlockTrial: String, Codable {
         default: return 0
         }
     }
+    var usesPassword: Bool { self == .baseline || self == .verify }
 }
 
 enum TrialResult: String, Codable {
-    case interrupted, observed, dot, noDot, disappeared, uncertain, blocked, automatic, manual
+    case interrupted, observed, dot, noDot, disappeared, uncertain, blocked, automatic, manual, skipped
+}
+
+struct UnlockAccess: Codable, Equatable {
+    let ax: Bool
+    let post: Bool
+
+    var blocker: String? {
+        if !ax { return "Accessibility check failed" }
+        if !post { return "Event posting preflight failed" }
+        return nil
+    }
 }
 
 struct UnlockRound: Codable {
@@ -23,26 +35,108 @@ struct UnlockRound: Codable {
     let strategy: UnlockTrial
     var events: [String] = []
     var result: TrialResult?
+    var desktop: UnlockAccess?
+    var locked: UnlockAccess?
+    var matchMs: Int?
+    var dispatchMs: Int?
+    var unlockMs: Int?
+    var extraMatches = 0
+    var blocker: String?
+
+    mutating func acceptMatch(at time: Int) -> Bool {
+        guard trial != .manual, matchMs == nil, result == nil, blocker == nil else {
+            extraMatches += 1
+            return false
+        }
+        matchMs = time
+        return true
+    }
+
+    var canSubmitBaseline: Bool {
+        trial == .baseline && matchMs != nil && dispatchMs == nil && result == nil && blocker == nil
+    }
+
+    // A transition proves only that the session unlocked. Once we tried
+    // posting an event, only the user's answer can identify what happened.
+    func resultAtUnlock(pending: Bool) -> TrialResult? {
+        if dispatchMs != nil { return nil }
+        if trial == .manual { return .observed }
+        if pending || matchMs == nil { return .interrupted }
+        if trial == .focus && blocker == nil { return .observed }
+        return .blocked
+    }
+
+    var summary: String {
+        let path = trial == strategy ? trial.rawValue : "\(trial.rawValue) (\(strategy.rawValue))"
+        return "\(path) — \(result?.rawValue ?? "incomplete")" + (blocker.map { " · \($0)" } ?? "")
+    }
 }
 
 struct UnlockPlan: Codable {
+    var schema = 3
     var rounds: [UnlockRound] = []
     var next: UnlockTrial? = .manual
     var candidate: UnlockTrial?
     var successes = 0
-    var finding = "Collecting baseline"
+    var finding = "Start with a manual unlock. No typing by immurok in this round."
+
+    var strategy: UnlockTrial? {
+        next == .directed || next == .verify ? candidate : next
+    }
 
     static func focusAllowsInput(password: Bool, front: Int32, active: Int32?, owner: Int32?, secure: Bool) -> Bool {
         guard front > 0, active == nil || active == front, owner == nil || owner == front else { return false }
         return !password || (owner == front && secure)
     }
 
+    mutating func skipBaseline(observeFocus: Bool) {
+        guard next == .baseline else { return }
+        rounds.append(UnlockRound(trial: .baseline, strategy: .baseline))
+        finish(.skipped)
+        if observeFocus {
+            next = .focus
+            finding = "Observe lock window activation without entering anything."
+        }
+    }
+
+    mutating func halt(_ reason: String) {
+        guard next != nil, !rounds.isEmpty, rounds.last?.result == nil else { return }
+        rounds[rounds.count - 1].blocker = reason
+        rounds[rounds.count - 1].result = .blocked
+        next = nil
+        finding = "\(reason). Testing stopped. Export this report before starting over."
+    }
+
     mutating func finish(_ result: TrialResult) {
         guard let trial = next, rounds.last?.trial == trial, rounds.last?.result == nil else { return }
         rounds[rounds.count - 1].result = result
-        if result == .interrupted { return }
+        if result == .interrupted {
+            finding = "Unlocked before the test ran. Repeat this round."
+            return
+        }
         next = nil
-        if trial == .verify {
+        switch trial {
+        case .manual:
+            finding = "Manual reference recorded. The regular unlock test is optional."
+            next = .baseline
+        case .baseline:
+            if result == .automatic {
+                finding = "User confirmed regular unlock. The failure was not reproduced."
+            } else {
+                finding = "No confirmed regular unlock. Compare single markers without Return."
+                next = .A
+            }
+        case .focus:
+            finding = "Activation observed. Compare single markers without Return."
+            next = .A
+        case .directed:
+            guard result == .dot else {
+                finding = "No confirmed PID-directed marker. No password test."
+                return
+            }
+            finding = "Both marker routes produced a dot. Password verification is optional."
+            next = .verify
+        case .verify:
             guard result == .automatic else {
                 finding = "Verification stopped. No confirmed automatic unlock in the last round."
                 return
@@ -50,40 +144,33 @@ struct UnlockPlan: Codable {
             successes += 1
             if successes < 3 { next = .verify }
             else { finding = "Three user-confirmed automatic unlocks with strategy \(candidate?.rawValue ?? "?")." }
-            return
-        }
-        if trial == .manual { finding = "Baseline recorded. Next, compare focus after activation."; next = .focus; return }
-        if trial == .focus { finding = "Testing a single character without Return."; next = .A; return }
-        if result == .dot {
-            if trial == .D {
-                finding = "The virtual-key test produced a dot. Check Unicode compatibility. No password test with layout-dependent keys."
+        case .A, .B, .C, .D, .E:
+            if result == .dot {
+                guard trial != .D else {
+                    finding = "A virtual key produced a dot. No password test with layout-dependent keys."
+                    return
+                }
+                candidate = trial
+                next = .directed
+                finding = "Marker visible in \(trial.rawValue). Compare PID delivery with the same focus and delay."
                 return
             }
-            candidate = trial
-            next = .verify
             switch trial {
-            case .A: finding = "Marker visible after activation. Test PID delivery and standard Return."
-            case .B: finding = "Preserving focus produced a dot. Check the activation timeline."
-            case .C: finding = "Delayed input with original focus produced a dot."
-            case .E: finding = "Delayed input after activation produced a dot."
+            case .A: next = .B
+            case .B: next = .C
+            case .C: next = .D
+            case .D: next = .E
             default: break
             }
-            return
-        }
-        switch trial {
-        case .A: next = .B
-        case .B: next = .C
-        case .C: next = .D
-        case .D: next = .E
-        default:
-            finding = "No confirmed dot. Review blocked trials, focus and AX availability. System filtering is unproven."
+            finding = next == nil ? "No confirmed dot. Check blocked rounds before interpreting results."
+                                  : "No confirmed dot. Try the next marker."
         }
     }
 
     var markdown: String {
-        var lines = ["# immurok unlock diagnostics", "", finding, "", "Confirmed automatic unlocks: \(successes)/3"]
+        var lines = ["# immurok unlock diagnostics v\(schema)", "", finding, "", "Confirmed candidate unlocks: \(successes)/3"]
         for round in rounds {
-            lines += ["", "## \(round.trial.rawValue) (\(round.strategy.rawValue)) — \(round.result?.rawValue ?? "incomplete")", "","```text"]
+            lines += ["", "## \(round.summary)", "", "Additional matches: \(round.extraMatches)", "", "```text"]
             lines += round.events
             lines.append("```")
         }

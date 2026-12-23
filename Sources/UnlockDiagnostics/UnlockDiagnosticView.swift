@@ -10,33 +10,41 @@ struct UnlockDiagnosticView: View {
     private var trial: UnlockTrial? { session.plan.next }
     private var instruction: String {
         switch trial {
-        case .manual: return "Lock with ⌃⌘Q. Wait five seconds, then unlock by typing your password. Do not touch the reader."
-        case .focus: return "Lock with ⌃⌘Q. With the display awake, touch the reader once. We’ll try to activate the lock window without typing. Wait five seconds, then unlock manually."
-        case .verify: return "This round uses your saved Mac password once, only after a verified fingerprint and secure focus checks. Lock with ⌃⌘Q. With the password field empty, touch once. Wait ten seconds. If still locked, clear the field before unlocking manually."
-        default: return "Lock with ⌃⌘Q. With the display awake and the password field empty, touch the reader once. Look for one dot. We won’t press Return. Wait five seconds, clear the field, then unlock manually."
+        case .manual:
+            return "Press ⌃⌘Q. Wait five seconds, then unlock by typing your password. Do not touch the reader."
+        case .focus:
+            return "Press ⌃⌘Q and touch once. We’ll try activating the lock window without typing. Wait five seconds, then unlock manually."
+        case .baseline, .verify:
+            return "One saved password attempt, no automatic retry. Skip if your account may lock out. Press ⌃⌘Q, keep the display awake and the field empty, then touch once. Wait ten seconds. If still locked, clear the field and unlock manually."
+        default:
+            return "Press ⌃⌘Q. With the display awake and the password field empty, touch once. Look for one dot. We won’t press Return. Wait five seconds, clear the field, then unlock manually."
+        }
+    }
+
+    private var startTitle: String {
+        switch trial {
+        case .baseline: return "Allow one password attempt"
+        case .verify: return "Allow one candidate password attempt"
+        default: return "Check access and start"
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label("Screen unlock diagnostics", systemImage: "lock.display").font(.title2.bold())
                 Spacer()
                 Button("Close") { session.stop(); dismiss() }
             }
-            Text("Normal fingerprint unlock pauses during the wizard. No keystrokes, field contents or screenshots are recorded. Reports stay on this Mac until you share them.")
-                .foregroundStyle(.secondary)
+            Text("Normal unlock pauses while testing. Avoid Touch ID and Apple Watch. The report stays on this Mac and excludes passwords, typed text and screenshots.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
             if session.phase != .stopped, let trial {
                 Text("Round \(session.plan.rounds.count + (session.phase == .ready ? 1 : 0)) · \(trial.rawValue)".uppercased())
                     .font(.caption.bold()).foregroundStyle(Color.accentColor)
-                Text(instruction).fixedSize(horizontal: false, vertical: true)
-                if session.phase == .ready {
-                    Button(trial == .verify ? "Allow one password test" : "Start round") { session.arm() }
-                        .buttonStyle(.borderedProminent)
-                } else if session.phase == .feedback {
-                    if trial == .verify {
-                        Text("Did the fingerprint unlock your Mac without any other action or Apple Watch?")
+                if session.phase == .feedback {
+                    if trial.usesPassword {
+                        Text("Did the fingerprint alone unlock your Mac?")
                         HStack {
                             Button("Yes, fingerprint only") { session.answer(.automatic) }
                             Button("No, manual unlock") { session.answer(.manual) }
@@ -52,18 +60,30 @@ struct UnlockDiagnosticView: View {
                         }
                     }
                 } else {
-                    Text("Waiting for lock and unlock · 90 second limit").foregroundStyle(.secondary)
+                    Text(instruction).fixedSize(horizontal: false, vertical: true)
+                    if session.phase == .ready {
+                        HStack {
+                            Button(startTitle) { session.arm() }.buttonStyle(.borderedProminent)
+                            if trial == .baseline {
+                                Button("Observe focus only") { session.skipBaseline(observeFocus: true) }
+                                Button("Skip to markers") { session.skipBaseline() }
+                            }
+                        }
+                    } else {
+                        Text("Waiting for lock and unlock · 90 second limit").foregroundStyle(.secondary)
+                    }
                 }
             } else {
-                Text("Session ended").font(.headline)
                 Button("Start over") { session.open() }
             }
             if !session.status.isEmpty { Text(session.status).foregroundStyle(.orange) }
             Divider()
-            Text(session.plan.finding).font(.headline)
+            Text(session.plan.finding).font(.headline).fixedSize(horizontal: false, vertical: true)
             ScrollView {
-                Text(session.plan.markdown).font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                if session.phase != .locked {
+                    Text(session.plan.markdown).font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             HStack {
                 if session.phase != .stopped { Button("Stop") { session.stop() } }
@@ -73,7 +93,7 @@ struct UnlockDiagnosticView: View {
             }
         }
         .padding(24)
-        .frame(width: 570, height: 560)
+        .frame(width: 590, height: 570)
         .onAppear { session.open() }
         .onDisappear { session.stop() }
         .alert("Unable to save report", isPresented: $exportError) { Button("OK") {} }
