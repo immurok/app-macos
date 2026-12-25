@@ -318,6 +318,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let detectT0 = CFAbsoluteTimeGetCurrent()
             let injectionContext = AuthContextDetector().detect()
             let detectMs = Int((CFAbsoluteTimeGetCurrent() - detectT0) * 1000)
+            var privacyPrompt = false
             switch injectionContext {
             case .secureField(let item, let field, let sheet):
                 // 密码来源与提交策略都来自条目自身（enabled 已在 detect() 过滤）。
@@ -355,6 +356,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         focusedOwner = NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier ?? "pid=\(ownerPID)"
                     }
                 }
+                privacyPrompt = DisabledAuthHint.matchesPrivacyPrompt(front: frontBundle, owner: focusedOwner, role: focusedSubrole)
                 LogManager.shared.log("[inject/detect] no match front=\(frontBundle) owner=\(focusedOwner) focusedSubrole=\(focusedSubrole) +\(detectMs)ms")
             }
 
@@ -368,6 +370,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let itemEnabled = AutomationStore.shared.enabledItems().contains { $0.isTouchIDAutoFill }
                 guard itemEnabled else {
                     LogManager.shared.log("LocalAuthentication dialog → Touch ID auto-fill disabled, skip")
+                    if case .untrusted = localAuth { return }
+                    DisabledAuthHint.touchID.show() {
+                        NotificationCenter.default.post(name: .openSettingsWindow, object: SettingsTab.automation)
+                    }
                     return
                 }
                 guard let pw = ImmurokSecurity.shared.loadPassword() else {
@@ -392,6 +398,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             let isAuthorizationEnabled = SetupManager.shared.isAuthorizationEnabled
             guard isAuthorizationEnabled else {
+                if privacyPrompt {
+                    DisabledAuthHint.gui.show() {
+                        NotificationCenter.default.post(name: .openSettingsWindow, object: SettingsTab.permissions)
+                    }
+                }
                 NSLog("Authorization feature disabled, ignoring fingerprint")
                 return
             }
