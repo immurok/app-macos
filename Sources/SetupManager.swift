@@ -108,13 +108,16 @@ class SetupManager: ObservableObject {
     @Published private(set) var pamKeyStatus: PamKeyStatus = .notInstalled
 
     /// 读 /etc/immurok/pam/<uid>.keyid 与钥匙串里 pam_key 的 key_id 比较。不需要 root。
-    /// PAM 模块只认 <uid>.key：.key 不在就是兼容模式，哪怕 .keyid 这份旁注还留着。
-    /// .key 是 root 0600 读不了，但目录可列，能确认它在不在；不在就按未启用报，
-    /// 否则界面会在实际已退回兼容模式时仍显示「已启用」。
+    /// A key ID alone cannot enable fingerprint PAM authentication.
     func refreshPamKeyStatus() {
         var st = stat()
         guard lstat("/etc/immurok/pam/\(getuid()).key", &st) == 0 else {
             pamKeyStatus = .notInstalled
+            return
+        }
+        guard st.st_uid == 0, (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_mode & 0o077 == 0, st.st_size == 32 else {
+            pamKeyStatus = .mismatch
             return
         }
         let path = "/etc/immurok/pam/\(getuid()).keyid"
@@ -124,7 +127,7 @@ class SetupManager: ObservableObject {
             return
         }
         guard let mine = ImmurokSecurity.shared.pamKeyId() else {
-            // root 有、钥匙串没有：条目丢了，PAM 会拒绝我们的裸 OK
+            // The app also needs its matching Keychain copy.
             pamKeyStatus = .mismatch
             return
         }

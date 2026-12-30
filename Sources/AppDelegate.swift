@@ -303,7 +303,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
 
         // Check if screen is locked
-        if isScreenLocked() {
+        if Self.isScreenLocked() {
             NSLog("Screen is locked, unlocking...")
             Task { @MainActor in LogManager.shared.log("Unlocking screen") }
             lastAuthFlowAt = Date()
@@ -446,7 +446,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Screen Lock Detection
 
-    private func isScreenLocked() -> Bool {
+    static func isScreenLocked() -> Bool {
         // Check if screen is locked using CGSession
         guard let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
             return false
@@ -857,7 +857,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in LogManager.shared.log("Lock request ignored (feature disabled)") }
             return
         }
-        if isScreenLocked() {
+        if Self.isScreenLocked() {
             NSLog("Lock request ignored: screen already locked")
             Task { @MainActor in LogManager.shared.log("Lock request ignored (already locked)") }
             return
@@ -998,7 +998,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// 注入步骤本身在 AutomationInjection（与 Automation 页的测试按钮共用）。
     @MainActor @discardableResult
     private func injectAutomationSecret(item: AutomationItem, field: AXUIElement, sheet: AXUIElement) -> Bool {
-        guard AutomationInjection.injectSecret(item: item, field: field, sheet: sheet) else { return false }
+        // A stale target consumes this touch. Falling through could authorize a different dialog.
+        if case .noSecret = AutomationInjection.injectSecret(item: item, field: field, sheet: sheet) { return false }
         lastAuthFlowAt = Date()
         return true
     }

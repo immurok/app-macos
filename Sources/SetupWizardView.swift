@@ -121,8 +121,7 @@ struct SetupWizardView: View {
         // （macOS 27 安装时 TCC 被拒 / 系统升级重置）才插入安装检查步
         if !setupManager.isPAMModuleInstalled || setupManager.needsPAMRepair { s.append(.pam) }
         s.append(contentsOf: [.connect, .pair, .password, .fingerprint, .accessibility])
-        // PAM 强认证：不启用的话 sudo / 系统授权只凭 pam.sock 上的回复放行（兼容模式），
-        // 本用户任何进程都能伪造。引导里明着问一次，不再让兼容模式成为静默默认。
+        // Skipping key setup leaves sudo and system authorization with the remaining PAM modules.
         // 模块没装时这一步没意义（imk pam-key install 也跑不了），等模块装好后由横幅兜底。
         if setupManager.isPAMModuleInstalled && setupManager.pamKeyStatus != .installed { s.append(.strongAuth) }
         s.append(.finish)

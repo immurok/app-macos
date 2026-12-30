@@ -202,7 +202,11 @@ final class AutomationTester: ObservableObject {
 
         switch AuthContextDetector().detect(only: [item]) {
         case .secureField(let hit, let field, let sheet):
-            return AutomationInjection.injectSecret(item: hit, field: field, sheet: sheet) ? Task { true } : nil
+            switch AutomationInjection.injectSecret(item: hit, field: field, sheet: sheet) {
+            case .submitting(let submission): return submission
+            case .cancelled: return Task { false }
+            case .noSecret: return nil
+            }
         case .appStoreConfirmSheet(let hit, let sheet):
             guard let pw = ImmurokSecurity.shared.loadSecret(service: hit.secretService) else { return nil }
             LogManager.shared.log("[automation-test] driving App Store wizard")

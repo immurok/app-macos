@@ -2,6 +2,19 @@ import XCTest
 @testable import AuthInjectionKit
 
 final class AutomationItemTests: XCTestCase {
+    func testForegroundRequirementIsIndependentOfSubmitStrategy() throws {
+        let defaults = AutomationItem.builtinDefaults()
+        var desktop = try XCTUnwrap(defaults.first { $0.builtinKey == "1password" })
+        XCTAssertFalse(desktop.requiresFrontmostTarget)
+        desktop.builtinKey = nil
+        for strategy: SubmitStrategy in [.generic, .rightArrow, .belowButton] {
+            desktop.submitStrategy = strategy
+            XCTAssertTrue(desktop.requiresFrontmostTarget)
+        }
+        let browser = try XCTUnwrap(defaults.first { $0.builtinKey == "bitwarden" })
+        XCTAssertTrue(browser.requiresFrontmostTarget)
+    }
+
     func testCodableRoundTrip() throws {
         let item = AutomationItem(
             id: UUID(), name: "My App", enabled: true, builtinKey: nil,

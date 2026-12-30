@@ -34,6 +34,10 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
         self.fieldAXIdentifier = fieldAXIdentifier; self.submitStrategy = submitStrategy
     }
 
+    /// Custom apps and browser extensions act on the window the user is interacting with.
+    /// Built-in system dialogs and the 1Password helper may have a different foreground owner.
+    public var requiresFrontmostTarget: Bool { builtinKey == nil || targetKind == .browserExtension }
+
     /// 密码所在 Keychain service：内置沿用旧 service（不丢已配置密码），自定义按 uuid。
     public var secretService: String {
         switch builtinKey {

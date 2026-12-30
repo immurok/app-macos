@@ -11,7 +11,8 @@ import Darwin
 ///   App  → imk: `OK` (fingerprint matched, pre-auth set for sudo)
 ///                `REJECT` (user closed overlay or 30s timeout)
 ///                `BUSY`   (another auth in flight)
-///                `ERROR`  (BLE not connected, app not running, etc.)
+///                `ERROR:NOT_CONNECTED` / `ERROR:NOT_VERIFIED` (device not ready;
+///                App 1.6.18 and earlier send a bare `ERROR`)
 enum AgentApproval {
     enum Result {
         case approved
@@ -68,6 +69,12 @@ enum AgentApproval {
         case "OK":     return .approved
         case "REJECT": return .rejected
         case "BUSY":   return .error("another auth or key operation is in flight — retry in a moment")
+        case "ERROR:NOT_CONNECTED":
+            return .error("device not connected. Touch it or press its button to wake it, then retry")
+        case "ERROR:NOT_VERIFIED":
+            return .error("device connected but not verified yet. Retry in a moment; if it keeps failing, check the Device tab in the immurok app")
+        case "ERROR":  // 1.6.18 及更早的 App 不带原因
+            return .error("device not ready. Check that it is connected in the immurok app, then retry")
         default:       return .error("unexpected response: \(resp)")
         }
     }

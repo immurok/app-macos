@@ -167,7 +167,7 @@ private func pamKeyRemove(uid: uid_t) -> Int32 {
             return 1
         }
     }
-    print("pam_key removed for uid \(uid) (PAM back to compat mode)")
+    print("pam_key removed for uid \(uid) (immurok fingerprint approval for PAM is disabled)")
     return 0
 }
 
@@ -175,13 +175,18 @@ private func pamKeyRemove(uid: uid_t) -> Int32 {
 /// 里根本没有），4=App 连不上/回复异常，没法比较。
 private func pamKeyStatus(uid: uid_t) -> Int32 {
     let idPath = PamKeyPaths.keyId(uid: uid)
-    // pam_immurok 只认 .key；.key 不在就是兼容模式，.keyid 留着也不算已安装。
+    // The key file is required even if an old key ID remains.
     var st = stat()
     guard lstat(PamKeyPaths.key(uid: uid), &st) == 0,
           let installed = try? String(contentsOfFile: idPath, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !installed.isEmpty else {
         print("not installed")
         return 2
+    }
+    guard st.st_uid == 0, (st.st_mode & S_IFMT) == S_IFREG,
+          st.st_mode & 0o077 == 0, st.st_size == 32 else {
+        print("PAM key file is unusable. Run: sudo imk pam-key install")
+        return 3
     }
     guard let sock = socketPath(forUid: uid) else {
         print("installed (\(installed)); app not reachable, cannot compare")

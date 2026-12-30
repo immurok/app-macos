@@ -1,0 +1,22 @@
+name: macOS tests
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Run Swift tests
+        run: swift test
+      - name: Run PAM tests
+        run: make -C pam test
+      - name: Test installer and uninstaller scripts
+        run: |
+          bash packaging/test-postinstall.sh
+          bash packaging/test-repair-postinstall.sh
+          bash packaging/test-uninstall-postinstall.sh
+          python3 packaging/test-preserve-uninstall.py

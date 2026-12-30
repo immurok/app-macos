@@ -59,9 +59,20 @@ struct MenuBarStatusLabel: View {
             } else {
                 Image(systemName: "touchid")
             }
-            Circle()
-                .fill(viewModel.isDeviceConnected ? Color.green : Color.red)
-                .frame(width: 6, height: 6)
+            if let level = viewModel.lowBatteryLevel {
+                HStack(spacing: 2) {
+                    Image(systemName: "battery.0")
+                    Text("\(level)%").monospacedDigit()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text("notify.battery.low.body".localized(level)))
+            } else {
+                Circle()
+                    .fill(viewModel.isDeviceConnected ? Color.green : Color.red)
+                    .frame(width: 6, height: 6)
+            }
             if viewModel.firmwareUpdate.updateAvailable || viewModel.appUpdate.updateAvailable {
                 Circle()
                     .fill(Color.orange)
@@ -183,7 +194,7 @@ struct MenuBarView: View {
                 HStack(spacing: 8) {
                     Image(systemName: batteryIcon(for: level))
                         .font(.system(size: 11))   // 横向电池符号偏宽，缩小到与其他图标视觉一致
-                        .foregroundColor(level <= 15 ? .red : .secondary)
+                        .foregroundColor(viewModel.lowBatteryLevel != nil ? .red : .secondary)
                         .frame(width: 16)
                     Text("menu.battery".localized(level))
                         .foregroundColor(.secondary)

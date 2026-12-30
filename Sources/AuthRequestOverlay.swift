@@ -74,8 +74,6 @@ final class AuthRequestOverlay {
     /// Take the panel down immediately, without a terminal-state flash.
     /// Used when the user closes a system-dialog prompt to type a password.
     func hideNow() {
-        dismissTimer?.invalidate()
-        dismissTimer = nil
         hide()
     }
 
@@ -111,8 +109,11 @@ final class AuthRequestOverlay {
         // before the panel slides out.
         dismissTimer?.invalidate()
         let delay: TimeInterval = (status == .approved) ? 0.6 : 1.2
-        dismissTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.hide() }
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] timer in
+            Task { @MainActor in
+                guard let self, self.dismissTimer === timer else { return }
+                self.hide()
+            }
         }
     }
 
@@ -137,7 +138,12 @@ final class AuthRequestOverlay {
     }
 
     private func hide() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
         panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
+        onReject = nil
         // A system authorization dialog owns the keyboard focus (password
         // field). Re-activating whatever app was frontmost underneath it
         // could pull focus away from that field, so leave focus alone.

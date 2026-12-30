@@ -5,6 +5,8 @@ import AuthInjectionKit
 /// 密码注入的执行层：写值 + 聚焦 + 提交。不做上下文判定（见 AuthContextDetector）、
 /// 不做白名单校验（见 InjectionWhitelist）——只负责把 secret 打进已确认的 AX 元素。
 struct AuthInjector {
+    var mayPostInput: () -> Bool = { true }
+
 
     /// 直接把密码写进安全框（不经键盘 → Secure Event Input 拦不到）。
     @discardableResult
@@ -15,10 +17,10 @@ struct AuthInjector {
     }
 
     /// 聚焦目标框：先 kAXFocused=true；失败则按 frame 中心合成鼠标点击。
-    func focus(_ field: AXUIElement) {
+    func focus(_ field: AXUIElement, allowMouseFallback: Bool = true) {
         let r = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         if r == .success { return }
-        if let center = frameCenter(of: field) {
+        if allowMouseFallback, let center = frameCenter(of: field) {
             clickMouse(at: center)
         }
     }
@@ -121,8 +123,7 @@ struct AuthInjector {
             // 鼠标事件不受 Secure Event Input 限制，是真正能触发网页 <button> 的点击。
             let center = CGPoint(x: arrow.1.midX, y: arrow.1.midY)
             logLine("submitOnePassword -> click unlock arrow center=\(center) frame=\(arrow.1)")
-            clickMouse(at: center)
-            return true
+            return clickMouse(at: center)
         }
         logLine("submitOnePassword: arrow not located geometrically, falling back to generic submit")
         return submit(container: container, field: field)
@@ -158,8 +159,7 @@ struct AuthInjector {
         if let unlock {
             let center = CGPoint(x: unlock.1.midX, y: unlock.1.midY)
             logLine("submitBitwarden → click Unlock center=\(center) frame=\(unlock.1)")
-            clickMouse(at: center)
-            return true
+            return clickMouse(at: center)
         }
         logLine("submitBitwarden: unlock button not located geometrically, falling back to generic submit")
         return submit(container: container, field: field)
@@ -247,6 +247,7 @@ struct AuthInjector {
         let src = CGEventSource(stateID: .combinedSessionState)
         guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0x24, keyDown: true),
               let up = CGEvent(keyboardEventSource: src, virtualKey: 0x24, keyDown: false) else { return false }
+        guard mayPostInput() else { return false }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true
@@ -419,10 +420,13 @@ struct AuthInjector {
     }
 
     /// 合成鼠标点击（不是 KEY 事件）：Secure Event Input 只拦截键盘合成事件，鼠标事件不受影响。
-    private func clickMouse(at p: CGPoint) {
-        let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left)
-        let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left)
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+    @discardableResult
+    private func clickMouse(at p: CGPoint) -> Bool {
+        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left),
+              mayPostInput() else { return false }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 }

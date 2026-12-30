@@ -1104,16 +1104,16 @@ class BLEManager: NSObject {
         }
     }
 
-    func getFingerprintBitmap(completion: @escaping (UInt8) -> Void) {
+    func getFingerprintBitmap(completion: @escaping (UInt8?) -> Void) {
         guard deviceState.isConnected else {
-            completion(0)
+            completion(nil)
             return
         }
 
         sendCommand(.fpList) { response in
             guard let response = response, response.count >= 2 else {
                 NSLog("BLEManager: Invalid FP_LIST response")
-                completion(0)
+                completion(nil)
                 return
             }
 
@@ -1124,47 +1124,57 @@ class BLEManager: NSObject {
                 NSLog("BLEManager: Fingerprint bitmap: 0x%02X (%d templates)", bitmap, count)
                 completion(bitmap)
             } else {
-                completion(0)
+                completion(nil)
             }
         }
     }
 
     /// Get fingerprint count (for backward compatibility)
-    func getFingerprintCount(completion: @escaping (Int) -> Void) {
+    func getFingerprintCount(completion: @escaping (Int?) -> Void) {
         getFingerprintBitmap { bitmap in
-            let count = (0..<5).filter { bitmap & (1 << $0) != 0 }.count
-            completion(count)
+            completion(bitmap.map { ($0 & 0x1f).nonzeroBitCount })
         }
     }
 
-    /// Get device status including fingerprint bitmap and paired status
-    func getDeviceStatus(completion: @escaping (UInt8, Bool, Int?, String?) -> Void) {
+    struct DeviceStatus {
+        let bitmap: UInt8
+        let paired: Bool
+        let battery: Int?
+        let firmware: String?
+
+        init?(response: Data?) {
+            guard let response, response.count >= 3, response[0] == ImmurokStatus.ok.rawValue else { return nil }
+            bitmap = response[1]
+            paired = response[2] != 0
+            battery = response.count >= 4 ? Int(response[3]) : nil
+            if response.count >= 7 {
+                let version = "\(response[4]).\(response[5]).\(response[6])"
+                if response.count >= 9 {
+                    let build = UInt16(response[7]) << 8 | UInt16(response[8])
+                    firmware = version + "." + String(build, radix: 16)
+                } else {
+                    firmware = version
+                }
+            } else {
+                firmware = nil
+            }
+        }
+    }
+
+    /// A missing response leaves the last known device state intact.
+    func getDeviceStatus(completion: @escaping (DeviceStatus?) -> Void) {
         guard deviceState.isConnected else {
-            completion(0, false, nil, nil)
+            completion(nil)
             return
         }
 
         sendCommand(.getStatus) { [weak self] response in
-            guard let response = response, response.count >= 3,
-                  response[0] == ImmurokStatus.ok.rawValue else {
-                completion(0, false, nil, nil)
+            guard let response, let status = DeviceStatus(response: response) else {
+                completion(nil)
                 return
             }
 
-            let bitmap = response[1]
-            let isPaired = response[2] != 0
-            let batteryLevel = response.count >= 4 ? Int(response[3]) : nil
-            let firmwareVersion: String?
-            if response.count >= 9 {
-                let build = (UInt16(response[7]) << 8) | UInt16(response[8])
-                firmwareVersion = "\(response[4]).\(response[5]).\(response[6]).\(String(build, radix: 16, uppercase: false))"
-            } else if response.count >= 7 {
-                firmwareVersion = "\(response[4]).\(response[5]).\(response[6])"
-            } else {
-                firmwareVersion = nil
-            }
-            NSLog("BLEManager: Status: bitmap=0x%02x, paired=%d, battery=%@, fw=%@", bitmap, isPaired ? 1 : 0, batteryLevel.map { "\($0)%" } ?? "n/a", firmwareVersion ?? "n/a")
-            if let version = firmwareVersion {
+            if let version = status.firmware {
                 self?.firmwareVersion = version
                 UserDefaults.standard.set(version, forKey: Self.lastFirmwareVersionKey)
                 DispatchQueue.main.async {
@@ -1186,7 +1196,7 @@ class BLEManager: NSObject {
                 }
             }
 
-            completion(bitmap, isPaired, batteryLevel, firmwareVersion)
+            completion(status)
         }
     }
 
@@ -1938,7 +1948,7 @@ class BLEManager: NSObject {
         }
     }
 
-    private func startReconnectTimer() {
+    private func startReconnectTimer(immediately: Bool = true) {
         stopReconnectTimer()
         searchLoggedThisEpisode = false
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -1951,7 +1961,7 @@ class BLEManager: NSObject {
         }
         reconnectTimer = timer
         timer.resume()
-        doConnect()
+        if immediately { doConnect() }
     }
 
     private func stopReconnectTimer() {
@@ -2063,8 +2073,9 @@ extension BLEManager: CBCentralManagerDelegate {
             NSLog("BLEManager: Bluetooth is powered off")
             // Bluetooth off implicitly disconnects all peripherals,
             // but didDisconnectPeripheral may not be called
-            if deviceState.isConnected {
+            if deviceState != .disconnected {
                 deviceState = .disconnected
+                isDeviceVerified = false
                 cmdCharacteristic = nil
                 rspCharacteristic = nil
                 otaCharacteristic = nil
@@ -2126,6 +2137,10 @@ extension BLEManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === self.peripheral else { return }
+        deviceState = .disconnected
+        cmdCharacteristic = nil
+        rspCharacteristic = nil
         let reason = error?.localizedDescription ?? "clean"
         testEventTap?(.disconnected(reason))
         NSLog("BLEManager: Disconnected (displaySleeping=%d, reason=%@)", displaySleeping, reason)
@@ -2172,11 +2187,10 @@ extension BLEManager: CBCentralManagerDelegate {
             cb(.failure(.generic))
         }
 
-        deviceState = .disconnected
         onDeviceDisconnected?()
 
         if !displaySleeping {
-            startReconnectTimer()
+            startReconnectTimer(immediately: false)
         } else {
             // Don't reconnect during sleep — active BLE reconnection can wake macOS.
             // Reconnection is deferred to onScreenDidWake.
@@ -2250,8 +2264,9 @@ extension BLEManager: CBPeripheralDelegate {
         }
 
         let nonce = ImmurokSecurity.shared.generateChallenge()
+        let connection = rspCharacteristic
         sendCommand(.challenge, payload: Array(nonce)) { [weak self] response in
-            guard let self = self else { return }
+            guard let self, self.deviceState.isConnected, self.rspCharacteristic === connection else { return }
 
             if let data = response, data.count >= 9, data[0] == ImmurokCommand.challenge.rawValue {
                 let hmac = data[1..<9]
@@ -2286,7 +2301,7 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard let characteristics = service.characteristics else { return }
+        guard peripheral === self.peripheral, let characteristics = service.characteristics else { return }
 
         for char in characteristics {
             if char.uuid == IMMUROK_CMD_CHAR_UUID {
@@ -2315,37 +2330,24 @@ extension BLEManager: CBPeripheralDelegate {
             }
         }
 
-        if cmdCharacteristic != nil && rspCharacteristic != nil && !deviceState.isConnected {
-            stopReconnectTimer()
-
-            // Subscribe to RSP notifications — must wait for confirmation
-            // before marking connected (device drops responses if CCC not enabled)
-            if let rspChar = rspCharacteristic, rspChar.properties.contains(.notify) {
-                peripheral.setNotifyValue(true, for: rspChar)
-                NSLog("BLEManager: Subscribing to RSP notifications...")
-            } else {
-                // No notify support — connect immediately (shouldn't happen)
-                let name = peripheral.name ?? "immurok"
-                deviceState = .connected(name: name)
-                NSLog("BLEManager: Ready - %@", name)
-                Task { @MainActor in LogManager.shared.log("GATT ready: \(name)") }
-                performChallengeVerification(name: name)
-            }
+        guard service.uuid == IMMUROK_SERVICE_UUID, !deviceState.isConnected else { return }
+        guard cmdCharacteristic != nil, let rsp = rspCharacteristic, rsp.properties.contains(.notify) else {
+            centralManager.cancelPeripheralConnection(peripheral)
+            return
         }
+        peripheral.setNotifyValue(true, for: rsp)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        guard characteristic.uuid == IMMUROK_RSP_CHAR_UUID else { return }
-
-        if let error = error {
-            NSLog("BLEManager: RSP notification subscribe FAILED: %@", error.localizedDescription)
+        guard peripheral === self.peripheral, characteristic === rspCharacteristic else { return }
+        guard error == nil, characteristic.isNotifying else {
+            NSLog("BLEManager: Response notifications unavailable; reconnecting")
+            // Reuse the disconnect path to fail pending operations and resubscribe.
+            centralManager.cancelPeripheralConnection(peripheral)
             return
         }
-
-        NSLog("BLEManager: RSP notifications confirmed (isNotifying=%d)", characteristic.isNotifying ? 1 : 0)
-
-        // Now safe to mark connected — device CCC is enabled
         guard !deviceState.isConnected else { return }
+        stopReconnectTimer()
         connectingStartTime = nil
         let name = peripheral.name ?? "immurok"
         deviceState = .connected(name: name)
@@ -2439,8 +2441,9 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
+        guard peripheral === self.peripheral, characteristic === rspCharacteristic else { return }
         testEventTap?(.rx(characteristic.value ?? Data()))
-        guard let data = characteristic.value, data.count >= 1 else {
+        guard error == nil, let data = characteristic.value, data.count >= 1 else {
             NSLog("BLEManager: didUpdateValueFor - empty data")
             if let cb = responseCallback {
                 responseCallback = nil

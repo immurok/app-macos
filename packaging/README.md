@@ -80,62 +80,26 @@ Settings → Secrets and variables → Actions → **New repository secret**:
 
 [`immurok/homebrew-tap`](https://github.com/immurok/homebrew-tap) serves
 `brew install --cask immurok/tap/immurok`, which installs this same pkg.
-After a `v*` tag publishes, the **Bump Homebrew cask** step clones the tap
-with `HOMEBREW_TAP_TOKEN`, runs its `scripts/bump.sh <version> <sha256>` and
-pushes. Pre-release tags are skipped. Without the secret the step only prints
-a warning; bump by hand:
+Stable releases update the tap when the repository variable
+`IMMUROK_PUBLISH_CASK` is set to `true` and the `HOMEBREW_TAP_TOKEN` secret
+is configured. The default is to publish the signed GitHub package only.
 
-```bash
-cd homebrew-tap && scripts/bump.sh 1.7.0 && git commit -am "immurok 1.7.0" && git push
-```
+### Preserving data during Homebrew upgrades
 
-Create the token at GitHub → Settings → Developer settings → Fine-grained
-tokens: resource owner `immurok`, repository `homebrew-tap` only, permission
-*Contents: Read and write*. Set it with
-`gh secret set HOMEBREW_TAP_TOKEN --repo immurok/app-macos`.
+The installer bundles two signed uninstall packages. The app uses
+`immurok_uninstall.pkg` for full removal. The companion tap change in
+[homebrew-preserve.patch](homebrew-preserve.patch) selects
+`immurok_preserve_uninstall.pkg` for Homebrew operations and stops if that
+package is missing. It retains user settings, automation data and the PAM keys
+for all users. Both paths remove active PAM references before Homebrew removes
+files by receipt. A subsequent install can change customized PAM ordering.
 
-#### Known issue: `brew upgrade` resets user configuration (not fixed yet)
-
-Found 2026-11-24 by reading the Homebrew source (7.0.16), the cask and
-`uninstall-postinstall`; not reproduced by running an actual upgrade.
-
-`brew upgrade --cask immurok` is a full uninstall followed by a fresh install.
-On upgrade Homebrew runs the installed cask's whole `uninstall` stanza (only
-`signal` is skipped) and gives the script no hint that it is an upgrade, so
-`immurok_uninstall.pkg` runs every time.
-
-| | Result of a `brew upgrade` |
-|---|---|
-| `~/.immurok` (`automation.json`, `ssh_keys.json`, `key_name_cache.json`) | removed: custom Automation items and per-item switches are lost |
-| `com.immurok.app` preferences | removed: every feature switch and sound setting is lost, first-run setup shows again |
-| immurok lines in `/etc/pam.d` | removed by the uninstall pkg, written again by the new pkg's postinstall |
-| `/etc/immurok/pam` (PAM channel key) | removed and **not** recreated by the pkg: PAM authentication has to be enabled again in the app (`imk pam-key install`) |
-| Keychain (login password, per-item passwords, pairing key, verified device) | kept: only the in-app uninstall clears it (`SetupManager` → `clearAllKeychainData()`), the brew path never reaches that code |
-
-Related cases:
-
-- Installed from the pkg only, never through brew: `brew upgrade` reports the
-  cask as not installed and does nothing. `brew install --cask` runs just the
-  installer, so nothing is lost; later upgrades go through the path above.
-- The uninstall script cannot simply be skipped on upgrade. The `pkgutil:`
-  directive deletes `pam_immurok.so` by receipt, and with the `/etc/pam.d`
-  lines still in place PAM fails to initialise: sudo and the system
-  authorization dialog stop working if the new pkg then fails to install.
-
-Planned fix (not implemented):
-
-1. The cask script drops a "keep user data" marker file before it runs the
-   uninstall pkg.
-2. `uninstall-postinstall` skips removing `~/.immurok` and the preferences
-   when the marker is present; everything else stays as it is.
-3. Removing user data is left to the cask's `zap` stanza, which already lists
-   both. The in-app uninstall and a hand-run uninstall pkg leave no marker and
-   keep their current behaviour.
-
-Limit of that fix: on upgrade Homebrew uses the **installed** cask and the
-**installed** uninstall pkg, not the new ones. The fix therefore takes effect
-one upgrade late; the upgrade from 1.6.11 or earlier still resets the
-configuration once.
+Homebrew runs the **installed cask's** uninstall instructions before installing
+the new version. Leave automatic cask updates off until the signed migration
+has been tested from an existing legacy installation. Verify user preferences,
+Keychain access, PAM key ownership and authentication for two users, then
+exercise a second upgrade with the new cask. A direct package install alone
+does not update Homebrew's record of the installed cask.
 
 ## Building locally
 

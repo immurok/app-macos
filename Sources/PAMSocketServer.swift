@@ -2,7 +2,7 @@
  * PAMSocketServer.swift - Unix socket server for PAM module communication
  *
  * Listens on ~/.immurok/pam.sock for authentication requests from pam_immurok
- * Protocol: "AUTH:username:service[:nonce_hex32]" -> "OK[:mac_hex32]" / "DENY" / "SKIP"
+ * Protocol: "AUTH:username:service:nonce_hex32" -> "OK:mac_hex32" / "DENY" / "SKIP"
  * (feature disabled — PAM module stays silent and falls through to password).
  * 有 nonce 时 OK 带对该 nonce 的 HMAC，见 spec 2026-09-03-pam-channel-mac-design.md。
  */
@@ -342,16 +342,17 @@ class PAMSocketServer {
             return
         }
 
-        // AUTH command handling
-        guard parts.count >= 2 else {
-            NSLog("PAMSocketServer: Invalid AUTH format")
-            sendResponse(clientSocket, response: "ERROR")
+        guard parts.count == 4, let nonce = parseNonce(parts[3]),
+              let key = ImmurokSecurity.shared.loadPamKey() else {
+            sendResponse(clientSocket, response: "SKIP")
             return
         }
-
         let user = String(parts[1])
-        let service = parts.count >= 3 ? String(parts[2]) : "unknown"
-        let nonce = parseNonce(parts.count >= 4 ? parts[3] : nil)
+        let service = String(parts[2])
+        func approvedResponse() -> String {
+            onAuthSuccess?()
+            return "OK:" + ImmurokSecurity.pamMac(key: key, nonce: nonce, user: user, service: service)
+        }
 
         NSLog("PAMSocketServer: Auth request for user=%@, service=%@", user, service)
 
@@ -363,8 +364,7 @@ class PAMSocketServer {
         // dead-end at a password prompt.
         if consumePreAuthorization(service: service) {
             NSLog("PAMSocketServer: Auth approved via pre-authorization for %@", user)
-            onAuthSuccess?()
-            sendResponse(clientSocket, response: okResponse(nonce: nonce, user: user, service: service))
+            sendResponse(clientSocket, response: approvedResponse())
             return
         }
 
@@ -555,8 +555,7 @@ class PAMSocketServer {
 
         let response: String
         if authResult {
-            response = okResponse(nonce: nonce, user: user, service: service)
-            onAuthSuccess?()
+            response = approvedResponse()
         } else if intent.value == .cancel {
             // Client hit Ctrl+C — the socket is already closed, so this is
             // only for the log. Never REJECT here: that code path kills the
@@ -605,17 +604,6 @@ class PAMSocketServer {
         sendResponse(clientSocket, response: response)
     }
 
-    /// 有 nonce 且本机有 pam_key 时回 `OK:<mac>`，否则回裸 `OK`（兼容旧 PAM 模块）。
-    /// PAM 侧是否要求 MAC 由 root 目录里的密钥文件决定，这里只负责能给就给。
-    private func okResponse(nonce: Data?, user: String, service: String) -> String {
-        guard let nonce = nonce else { return "OK" }
-        guard let key = ImmurokSecurity.shared.loadPamKey() else {
-            NSLog("PAMSocketServer: nonce present but no pam_key in Keychain — replying bare OK")
-            return "OK"
-        }
-        return "OK:" + ImmurokSecurity.pamMac(key: key, nonce: nonce, user: user, service: service)
-    }
-
     /// 解析 32 位十六进制 nonce；格式不对视为没有 nonce。
     private func parseNonce(_ s: Substring?) -> Data? {
         guard let s = s, s.count == 32 else { return nil }
@@ -650,10 +638,13 @@ class PAMSocketServer {
     private func handleAgentApprove(_ clientSocket: Int32, command: String) {
         NSLog("PAMSocketServer: AGENT_APPROVE for command: %@", command)
 
-        guard bleManager.deviceState.isConnected, bleManager.isDeviceVerified else {
-            NSLog("PAMSocketServer: AGENT_APPROVE rejected — device not ready")
-            Task { @MainActor in LogManager.shared.log("AGENT_APPROVE: ERROR (device not connected/verified)") }
-            sendResponse(clientSocket, response: "ERROR")
+        // 带上原因：imk 靠它告诉用户是没连上，还是连上了但校验没过。
+        let notReady: String? = !bleManager.deviceState.isConnected ? "NOT_CONNECTED"
+            : !bleManager.isDeviceVerified ? "NOT_VERIFIED" : nil
+        if let notReady {
+            NSLog("PAMSocketServer: AGENT_APPROVE rejected — %@", notReady)
+            Task { @MainActor in LogManager.shared.log("AGENT_APPROVE: ERROR:\(notReady)") }
+            sendResponse(clientSocket, response: "ERROR:\(notReady)")
             return
         }
 
@@ -861,15 +852,17 @@ class PAMSocketServer {
         }
 
         let semaphore = DispatchSemaphore(value: 0)
-        var count = 0
+        var count: Int?
 
         bleManager.getFingerprintCount { result in
             count = result
             semaphore.signal()
         }
 
-        _ = semaphore.wait(timeout: .now() + 5)
-
+        guard semaphore.wait(timeout: .now() + 6) == .success, let count else {
+            sendResponse(clientSocket, response: "ERROR:READ_FAILED")
+            return
+        }
         sendResponse(clientSocket, response: "OK:\(count)")
     }
 

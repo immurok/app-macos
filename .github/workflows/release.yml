@@ -106,13 +106,9 @@ jobs:
           # as a GitHub pre-release; clean tags (v1.20.0) publish as a full release.
           prerelease: ${{ contains(github.ref_name, '-') }}
 
-      # Point immurok/homebrew-tap at the pkg that was just published, so
-      # `brew upgrade --cask immurok` picks it up. Skipped for pre-releases
-      # and when the HOMEBREW_TAP_TOKEN secret (a PAT with contents:write on
-      # immurok/homebrew-tap) is missing; run the tap's scripts/bump.sh by
-      # hand in that case.
+      # Opt in after the installed legacy cask can be upgraded safely.
       - name: Bump Homebrew cask
-        if: github.event_name == 'push' && !contains(github.ref_name, '-')
+        if: github.event_name == 'push' && !contains(github.ref_name, '-') && vars.IMMUROK_PUBLISH_CASK == 'true'
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}

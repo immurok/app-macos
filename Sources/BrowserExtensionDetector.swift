@@ -24,19 +24,15 @@ struct BrowserExtensionDetector {
     /// - origin: 扩展来源前缀，如 `chrome-extension://nngceckbapebfimnlniiiahkandclblb/`
     /// - urlFragment: 解锁路由片段，如 `#/lock`（排除加/改条目路由）
     func detect(origin: String, urlFragment: String) -> (field: AXUIElement, container: AXUIElement, browserBundle: String)? {
-        for (bundle, teamID) in Self.browsers {
-            // 同一 bundle id 可能有多个进程实例；逐个校验签名（冒充进程排前面时真浏览器不漏检）。
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundle) {
-                guard InjectionWhitelist.processSatisfies(pid: app.processIdentifier, bundleID: bundle,
-                                                          signing: .developerID(teamID: teamID)) else { continue }
-                // 浏览器弹出系统授权框时 UI 线程同步阻塞、AX 不回话，先探测再遍历（见 AXAppProbe）。
-                guard let appEl = AXAppProbe.responsiveApplication(pid: app.processIdentifier, tag: "ext-scan \(bundle)") else { continue }
-                if let hit = soleSecureFieldInWebArea(appEl, origin: origin, urlFragment: urlFragment) {
-                    return (hit.field, hit.web, bundle)
-                }
-            }
-        }
-        return nil
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              let bundle = app.bundleIdentifier, let teamID = Self.browsers[bundle],
+              InjectionWhitelist.processSatisfies(pid: app.processIdentifier, bundleID: bundle,
+                                                   signing: .developerID(teamID: teamID)),
+              let appEl = AXAppProbe.responsiveApplication(pid: app.processIdentifier, tag: "ext-scan"),
+              let window = AXAppProbe.focusedWindow(of: appEl),
+              let hit = soleSecureFieldInWebArea(window, origin: origin, urlFragment: urlFragment)
+        else { return nil }
+        return (hit.field, hit.web, bundle)
     }
 
     // MARK: - 扫描

@@ -26,7 +26,12 @@ extension Notification.Name {
 
 @MainActor
 class AppViewModel: ObservableObject {
-    @Published var isDeviceConnected = false
+    @Published var isDeviceConnected = false {
+        didSet { if oldValue != isDeviceConnected { checkLowBattery() } }
+    }
+    @Published private(set) var statusReadFailed = false
+    @Published private var lastStatusRead: Date?
+    var hasCurrentDeviceStatus: Bool { isDeviceConnected && lastStatusRead != nil && !statusReadFailed }
     @Published var deviceName: String?
     @Published var fingerprintCount = 0
     @Published var isDevicePaired = false  // Device-side pairing status (ECDH)
@@ -68,19 +73,22 @@ class AppViewModel: ObservableObject {
         didSet { checkLowBattery() }
     }
 
-    /// 低电量只提醒一次；回到 ≥30%（充过电）后复位，下次掉下去可再提醒。
-    /// 电池设备没电 = 解锁/sudo/SSH 全部静默失效，不能一声不吭地耗到关机。
-    private var lowBatteryNotified = false
+    var lowBatteryLevel: Int? { LowBatteryWarning.lowLevel(isDeviceConnected ? batteryLevel : nil) }
+
+    private var batteryWarning = LowBatteryWarning.ready
+    private let lowBatteryPanel = LowBatteryPanel()
     private func checkLowBattery() {
-        guard let level = batteryLevel else { return }
-        if level <= 15 {
-            guard !lowBatteryNotified, isDeviceConnected else { return }
-            lowBatteryNotified = true
+        let reading = isDeviceConnected ? batteryLevel : nil
+        let warning = batteryWarning.update(level: reading, screenLocked: isScreenLocked)
+        if warning.notify, let level = reading {
             SystemNotifier.post(subtitle: "notify.battery.low.subtitle".localized,
                                 body: "notify.battery.low.body".localized(level),
                                 identifier: "immurok.battery.low")
-        } else if level >= 30 {
-            lowBatteryNotified = false
+        }
+        lowBatteryPanel.update(level: warning.panelLevel) { [weak self] in
+            guard let self else { return }
+            self.batteryWarning = .acknowledged
+            self.checkLowBattery()
         }
     }
 
@@ -111,6 +119,14 @@ class AppViewModel: ObservableObject {
             break
         }
 
+        if isDeviceConnected && statusReadFailed {
+            let unavailable = "device.status.unavailable".localized
+            if let lastStatusRead {
+                return "\(unavailable) · \("device.status.lastUpdate".localized) \(lastStatusRead.formatted())"
+            }
+            return unavailable
+        }
+        if isDeviceConnected && lastStatusRead == nil { return "keys.loading".localized }
         if let name = deviceName {
             return "device.connected.name".localized(name)
         }
@@ -153,7 +169,7 @@ class AppViewModel: ObservableObject {
     //   - User-initiated refresh (UI click) always works via refreshDeviceStatus.
     private var batteryReadTimer: Timer?
     private let batteryReadInterval: TimeInterval = 60 * 60   // 1 hour
-    private var isScreenLocked = false
+    private var isScreenLocked = AppDelegate.isScreenLocked()
     private var screenLockObserver: Any?
     private var screenUnlockObserver: Any?
 
@@ -162,7 +178,7 @@ class AppViewModel: ObservableObject {
         updateStatus()
         updateBluetoothStatus()
         setupScreenLockObservers()
-        startBatteryReadTimer()   // assume unlocked at start; lock notif will pause if needed
+        if !isScreenLocked { startBatteryReadTimer() }
 
         gateCancellable = gateController.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
@@ -208,14 +224,22 @@ class AppViewModel: ObservableObject {
             completion?()
             return
         }
-        bleManager.getDeviceStatus { [weak self] bitmap, isPaired, battery, fwVersion in
+        bleManager.getDeviceStatus { [weak self] status in
             Task { @MainActor in
+                guard self?.isDeviceConnected == true, let status else {
+                    self?.statusReadFailed = self?.isDeviceConnected == true
+                    completion?()
+                    return
+                }
+                let bitmap = status.bitmap
+                self?.statusReadFailed = false
+                self?.lastStatusRead = Date()
                 let count = (0..<5).filter { bitmap & (1 << $0) != 0 }.count
                 self?.fingerprintCount = count
-                self?.isDevicePaired = isPaired
+                self?.isDevicePaired = status.paired
                 self?.isPasswordConfigured = ImmurokSecurity.shared.hasPassword()
-                self?.batteryLevel = battery
-                if let fwVersion = fwVersion {
+                self?.batteryLevel = status.battery
+                if let fwVersion = status.firmware {
                     self?.firmwareVersion = fwVersion
                 }
                 FingerprintViewModel.cachedBitmap = bitmap
@@ -336,6 +360,8 @@ class AppViewModel: ObservableObject {
                 self?.isDeviceConnected = false
                 self?.isDeviceVerified = false
                 self?.deviceName = nil
+                self?.lastStatusRead = nil
+                self?.statusReadFailed = false
                 self?.firmwareVersion = nil
                 self?.firmwareUpdate.enforceMinimumIfNeeded()  // firmwareVersion=nil → 清 mandatoryUpdate
                 self?.batteryLevel = nil
@@ -406,6 +432,7 @@ class AppViewModel: ObservableObject {
 
         bleManager.getFingerprintBitmap { [weak self] bitmap in
             Task { @MainActor in
+                guard let bitmap, self?.isDeviceConnected == true else { return }
                 let count = (0..<5).filter { bitmap & (1 << $0) != 0 }.count
                 self?.fingerprintCount = count
                 // Sync to FingerprintViewModel's static cache
@@ -632,11 +659,15 @@ class AppViewModel: ObservableObject {
             // Pre-check device fingerprint bitmap. Firmware refuses PAIR_INIT
             // when bitmap != 0; we mirror the check here for an immediate UI
             // message rather than waiting for the device round-trip.
-            self?.bleManager.getDeviceStatus { [weak self] bitmap, _, _, _ in
+            self?.bleManager.getDeviceStatus { [weak self] status in
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     self.isPreparingPairing = false
-                    if bitmap != 0 && !asSecondHost {
+                    guard let status else {
+                        self.showAlert(title: "alert.error".localized, message: "device.status.unavailable".localized)
+                        return
+                    }
+                    if status.bitmap != 0 && !asSecondHost {
                         self.showAlert(title: "alert.error".localized,
                                        message: "pairing.needs.reset".localized)
                         return
@@ -853,6 +884,7 @@ class AppViewModel: ObservableObject {
 
     private func handleScreenLock() {
         isScreenLocked = true
+        checkLowBattery()
         batteryReadTimer?.invalidate()
         batteryReadTimer = nil
         LogManager.shared.log("Screen locked → battery timer paused")
@@ -860,6 +892,7 @@ class AppViewModel: ObservableObject {
 
     private func handleScreenUnlock() {
         isScreenLocked = false
+        checkLowBattery()
         startBatteryReadTimer()
         LogManager.shared.log("Screen unlocked → battery timer resumed")
     }

@@ -236,13 +236,18 @@ struct DeviceTabView: View {
                                 .frame(width: 18)
                             Text("device.status.bluetooth".localized)
                             Circle()
-                                .fill(viewModel.isDeviceConnected ? Color.green : Color.red)
+                                .fill(viewModel.hasCurrentDeviceStatus ? Color.green : (viewModel.isDeviceConnected ? .orange : .red))
                                 .frame(width: 10, height: 10)
 
                             // 点击「已连接：xxx」读取链路层实际连接参数并弹窗
                             // （GET_CONN_PARAMS 0x03，固件 1.7.2+；旧固件超时走失败文案）
                             Button {
                                 guard viewModel.isDeviceConnected, !isReadingConnParams else { return }
+                                if viewModel.statusReadFailed {
+                                    isReadingConnParams = true
+                                    viewModel.refreshDeviceStatus { isReadingConnParams = false }
+                                    return
+                                }
                                 // 固件 < 1.7.2 没有 0x03 命令：不发读取（避免白等
                                 // 3 秒超时），直接弹「需要 1.7.2+」提示。
                                 guard viewModel.supportsConnParams else {
@@ -304,7 +309,7 @@ struct DeviceTabView: View {
                                         Text("\(level)%")
                                             .font(.callout)
                                     }
-                                    .foregroundColor(level <= 10 ? .red : .secondary)
+                                    .foregroundColor(viewModel.lowBatteryLevel != nil ? .red : .secondary)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)

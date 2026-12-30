@@ -34,6 +34,20 @@ enum AXAppProbe {
         return el
     }
 
+    static func frontmostWindow(owning field: AXUIElement) -> AXUIElement? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(field, &pid) == .success,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        return focusedWindow(of: AXUIElementCreateApplication(pid))
+    }
+
+    static func focusedWindow(of application: AXUIElement) -> AXUIElement? {
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &window) == .success,
+              let window, CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
+        return (window as! AXUIElement)
+    }
+
     /// 单次检测里对一个目标进程做下行遍历的总时长上限（秒）。
     /// AX 查询由**目标 App 的主线程**同步应答：遍历期间用户正在打字的那个 App 会停止处理按键，
     /// 结束后积压的按键一次性吐出（用户感知为「卡顿后突然蹦出一串字」，对韩文等组字输入法

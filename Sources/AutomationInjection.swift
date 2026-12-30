@@ -6,27 +6,41 @@ import AuthInjectionKit
 /// Automation 页的测试按钮（AutomationTester）共用这一份，测试跑的就是真实路径的代码。
 enum AutomationInjection {
 
-    /// 把条目的密码注入已识别的密码框并按条目策略提交。条目没存密码返回 false（未做任何输入）。
+    enum Result { case submitting(Task<Bool, Never>), noSecret, cancelled }
+
+    /// A changed target consumes the gesture without scheduling a submission.
     @MainActor @discardableResult
-    static func injectSecret(item: AutomationItem, field: AXUIElement, sheet: AXUIElement) -> Bool {
-        guard let pw = ImmurokSecurity.shared.loadSecret(service: item.secretService) else { return false }
+    static func injectSecret(item: AutomationItem, field: AXUIElement, sheet: AXUIElement) -> Result {
+        guard let pw = ImmurokSecurity.shared.loadSecret(service: item.secretService) else { return .noSecret }
         LogManager.shared.log("[inject] secure field (\(item.name)) strategy=\(item.submitStrategy)")
-        let injector = AuthInjector()
-        injector.focus(field)
+        var injector = AuthInjector()
+        if item.requiresFrontmostTarget {
+            guard let window = AXAppProbe.frontmostWindow(owning: field) else { return .cancelled }
+            injector.mayPostInput = {
+                guard let current = AXAppProbe.frontmostWindow(owning: field) else { return false }
+                return CFEqual(window, current)
+            }
+        }
+        func targetIsCurrent() -> Bool {
+            AuthContextDetector().targetIsCurrent(item: item, field: field, container: sheet)
+        }
         // 注入前记下置灰的按钮：注入后变可用的那个就是提交键（见 AuthInjector.submit）。
         let armed = item.submitStrategy == .generic ? injector.disabledButtons(in: sheet) : []
-        injector.inject(pw, into: field)
+        guard targetIsCurrent() else { return .cancelled }
+        injector.focus(field, allowMouseFallback: !item.requiresFrontmostTarget)
+        guard injector.mayPostInput(), injector.inject(pw, into: field) == .success else { return .cancelled }
         // rightArrow(1Password) / belowButton(Bitwarden) 是 Chromium 网页表单：需专用提交
         //（鼠标点击解锁按钮，SEI 拦回车、AXPress 空操作）+ 稍长延时；Apple 原生框走通用 submit。
         let isWeb = (item.submitStrategy == .rightArrow || item.submitStrategy == .belowButton)
-        DispatchQueue.main.asyncAfter(deadline: .now() + (isWeb ? 0.3 : 0.15)) {
+        return .submitting(Task { @MainActor in
+            try? await Task.sleep(nanoseconds: isWeb ? 300_000_000 : 150_000_000)
+            guard !Task.isCancelled, injector.mayPostInput(), targetIsCurrent() else { return false }
             switch item.submitStrategy {
-            case .rightArrow:  injector.submitOnePassword(field: field, container: sheet)
-            case .belowButton: injector.submitBitwarden(field: field, container: sheet)
-            default:           injector.submit(container: sheet, field: field, armedCandidates: armed)
+            case .rightArrow: return injector.submitOnePassword(field: field, container: sheet)
+            case .belowButton: return injector.submitBitwarden(field: field, container: sheet)
+            default: return injector.submit(container: sheet, field: field, armedCandidates: armed)
             }
-        }
-        return true
+        })
     }
 
     /// 向 coreautha 密码页注入登录密码并点默认按钮。

@@ -884,9 +884,13 @@ class FingerprintViewModel: ObservableObject {
         // Fetch from device
         isLoading = true
         bleManager.getFingerprintBitmap { [weak self] bitmap in
-            NSLog("FingerprintView: getFingerprintBitmap returned 0x%02X", bitmap)
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                guard let bitmap, self.bleManager.deviceState.isConnected else {
+                    self.isLoading = false
+                    completion?()
+                    return
+                }
                 NSLog("FingerprintView: setting fingerprintBitmap to 0x%02X", bitmap)
                 self.fingerprintBitmap = bitmap
                 Self.cachedBitmap = bitmap

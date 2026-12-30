@@ -180,7 +180,7 @@ final class TestHooks {
         }
         // getDeviceStatus 内部 sendCommand 超时是 5s，这里给 +1s 余量，避免两个计时器在同一
         // 窗口触发导致误判撕裂读；超时时必须回 ERR:TIMEOUT，不能拿全 0 冒充"未配对"。
-        guard let st = waitFor(6.0, { done in ble.getDeviceStatus { b, p, batt, fw in done((b, p, batt, fw)) } }) else {
+        guard let st = waitFor(6.0, { done in ble.getDeviceStatus(completion: done) }) ?? nil else {
             conn.send("ERR:TIMEOUT"); return
         }
         let slot = waitFor(6.0) { done in ble.getSlotStatus { bm, ac in done((bm, ac)) } }
@@ -189,9 +189,9 @@ final class TestHooks {
         var j: [String: Any] = [
             "connected": true,
             "verified": ble.isDeviceVerified,
-            "fw": st.3 ?? ble.testFirmwareVersion ?? "",
-            "fp_bitmap": Int(st.0),
-            "paired": st.1,
+            "fw": st.firmware ?? ble.testFirmwareVersion ?? "",
+            "fp_bitmap": Int(st.bitmap),
+            "paired": st.paired,
             "slot_bitmap": Int(slot?.0 ?? 0),
             "slot_active": Int(slot?.1 ?? 0),
         ]
@@ -346,7 +346,7 @@ final class TestHooks {
     private func handleFpList(_ conn: TestConn) {
         guard ble.testIsConnected else { conn.send("ERR:NOT_CONNECTED"); return }
         // sendCommand 内部超时 5s，这里 +1s 余量避免与它撞在同一窗口。
-        guard let bm = waitFor(6, { done in ble.getFingerprintBitmap { done($0) } }) else {
+        guard let bm = waitFor(6, { done in ble.getFingerprintBitmap(completion: done) }) ?? nil else {
             conn.send("ERR:TIMEOUT"); return
         }
         conn.send("OK:" + String(format: "%02x", bm))

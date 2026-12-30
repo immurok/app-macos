@@ -38,6 +38,7 @@ struct AuthContextDetector {
            let ownerPID = ownerPID(of: focused),
            let ownerBundle = NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier,
            let item = appItems.first(where: { $0.matches(bundleID: ownerBundle) && $0.submitStrategy != .rightArrow }),
+           !item.requiresFrontmostTarget || NSWorkspace.shared.frontmostApplication?.processIdentifier == ownerPID,
            InjectionWhitelist.passesSigning(for: item, pid: ownerPID, bundleID: ownerBundle),
            let hit = enclosingContainer(of: focused) {
             // 属主是浏览器（如 Safari 内 Passwords 解锁）：只认原生 sheet，且上行链不得穿过
@@ -61,10 +62,11 @@ struct AuthContextDetector {
         for item in appItems where item.submitStrategy != .appStoreWizard {
             for bundleID in item.bundleIDs where !Self.webBrowserBundles.contains(bundleID) {
                 for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
-                    if item.submitStrategy == .generic && !app.isActive { continue }
+                    if (item.requiresFrontmostTarget || item.submitStrategy == .generic) && !app.isActive { continue }
                     guard InjectionWhitelist.passesSigning(for: item, pid: app.processIdentifier, bundleID: bundleID) else { continue }
                     guard let appEl = AXAppProbe.responsiveApplication(pid: app.processIdentifier, tag: "app-scan \(bundleID)") else { continue }
-                    if let hit = soleSecureFieldWithWindow(under: appEl) {
+                    let root = item.requiresFrontmostTarget ? AXAppProbe.focusedWindow(of: appEl) : appEl
+                    if let root, let hit = soleSecureFieldWithWindow(under: root) {
                         return .secureField(item: item, field: hit.field, sheet: hit.window)
                     }
                 }
@@ -92,6 +94,15 @@ struct AuthContextDetector {
         }
 
         return .none
+    }
+
+    /// A sheet can disappear or move behind another window while Keychain or AX is responding.
+    func targetIsCurrent(item: AutomationItem, field: AXUIElement, container: AXUIElement) -> Bool {
+        guard item.requiresFrontmostTarget else { return true }
+        guard case .secureField(_, let currentField, let currentContainer) = detect(only: [item]),
+              CFEqual(currentField, field), CFEqual(currentContainer, container),
+              let pid = ownerPID(of: field) else { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
     }
 
     /// LocalAuthentication 系统密码框（coreautha）的识别结果。

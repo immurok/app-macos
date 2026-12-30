@@ -1,0 +1,44 @@
+--- a/Casks/immurok.rb
++++ b/Casks/immurok.rb
+@@ -35,26 +35,23 @@
+   #
+   # The uninstall pkg is looked up outside the app bundle first, so it is
+   # still there when the app was dragged to the Trash. If neither copy
+-  # exists, the script only lets brew continue when nothing in /etc/pam.d
+-  # references the module any more.
++  # exists, abort. Never fall back to the destructive full-removal package.
++  # Coordinate release with the new signed package and legacy migration plan.
+   uninstall quit:    "com.immurok.app",
+             script:  {
+               executable:   "/bin/sh",
+               args:         [
+                 "-c",
+                 <<~SH,
+-                  for p in "/Library/Application Support/immurok/immurok_uninstall.pkg" \
+-                           "/Applications/immurok.app/Contents/Resources/immurok_uninstall.pkg"; do
++                  for p in "/Library/Application Support/immurok/immurok_preserve_uninstall.pkg" \
++                           "/Applications/immurok.app/Contents/Resources/immurok_preserve_uninstall.pkg"; do
+                     if [ -f "$p" ]; then
+                       exec /usr/sbin/installer -pkg "$p" -target /
+                     fi
+                   done
+-                  if grep -qsE '^[^#]*pam_immurok' /etc/pam.d/*; then
+-                    echo "immurok: uninstall pkg not found and /etc/pam.d still references pam_immurok.so." >&2
+-                    echo "immurok: reinstall immurok, then uninstall again. Nothing was removed." >&2
+-                    exit 1
+-                  fi
+-                  exit 0
++                  echo "immurok: preservation uninstaller missing; uninstall/upgrade stopped before receipt removal." >&2
++                  echo "immurok: use the vendor migration instructions for legacy installations; do not fall back to full uninstall." >&2
++                  exit 1
+                 SH
+               ],
+               sudo:         true,
+@@ -64,6 +61,7 @@
+               "com.immurok.pkg",
+               "com.immurok.repair",
+               "com.immurok.uninstall",
++              "com.immurok.preserve-uninstall",
+             ]
+ 
+   zap trash: [
