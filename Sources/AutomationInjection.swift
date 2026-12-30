@@ -24,6 +24,20 @@ enum AutomationInjection {
         func targetIsCurrent() -> Bool {
             AuthContextDetector().targetIsCurrent(item: item, field: field, container: sheet)
         }
+        func selectedButton() -> AXUIElement? {
+            guard let target = item.buttonTarget,
+                  let scope = AXButtonTarget.scope(of: field),
+                  let focused = AXAppProbe.frontmostWindow(owning: field),
+                  let window = AXButtonTarget.attribute(field, kAXWindowAttribute),
+                  CFEqual(window, focused),
+                  item.targetKind != .browserExtension || CFEqual(scope, sheet),
+                  let button = AXButtonTarget.resolve(target, in: scope, field: field,
+                                                      fieldID: item.fieldAXIdentifier),
+                  let buttonWindow = AXButtonTarget.attribute(button, kAXWindowAttribute),
+                  CFEqual(window, buttonWindow) else { return nil }
+            return button
+        }
+        if item.submitStrategy == .pressButton && selectedButton() == nil { return .cancelled }
         // 注入前记下置灰的按钮：注入后变可用的那个就是提交键（见 AuthInjector.submit）。
         let armed = item.submitStrategy == .generic ? injector.disabledButtons(in: sheet) : []
         guard targetIsCurrent() else { return .cancelled }
@@ -36,6 +50,11 @@ enum AutomationInjection {
             try? await Task.sleep(nanoseconds: isWeb ? 300_000_000 : 150_000_000)
             guard !Task.isCancelled, injector.mayPostInput(), targetIsCurrent() else { return false }
             switch item.submitStrategy {
+            case .pressButton:
+                guard let button = selectedButton(),
+                      (AXButtonTarget.attribute(button, kAXEnabledAttribute) as? Bool) != false,
+                      !Task.isCancelled, injector.mayPostInput(), targetIsCurrent() else { return false }
+                return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
             case .rightArrow: return injector.submitOnePassword(field: field, container: sheet)
             case .belowButton: return injector.submitBitwarden(field: field, container: sheet)
             default: return injector.submit(container: sheet, field: field, armedCandidates: armed)

@@ -45,6 +45,7 @@ final class AutomationItemTests: XCTestCase {
     func testBuiltinDefaultsShape() {
         let items = AutomationItem.builtinDefaults()
         XCTAssertEqual(Set(items.map { $0.builtinKey }), ["appstore", "passwords", "touchid", "softwareupdate", "1password", "bitwarden"])
+        XCTAssertEqual(Set(items.filter(\.enabled).compactMap(\.builtinKey)), ["passwords", "touchid", "softwareupdate"])
         // Touch ID auto-fill 紧跟 Passwords，复用登录密码。
         let keys = items.map { $0.builtinKey! }
         XCTAssertEqual(keys.firstIndex(of: "touchid"), keys.firstIndex(of: "passwords")! + 1)
@@ -86,7 +87,7 @@ final class AutomationItemTests: XCTestCase {
         var oldPw = defaults.first { $0.builtinKey == "passwords" }!
         let keptID = UUID()
         oldPw.id = keptID
-        oldPw.enabled = true
+        oldPw.enabled = false
         oldPw.bundleIDs = ["com.apple.Passwords"]   // 模拟旧版存盘
         let custom = AutomationItem(id: UUID(), name: "Mine", enabled: true, builtinKey: nil,
             targetKind: .app, bundleIDs: ["com.example.app"], signing: .applePlatform,
@@ -96,7 +97,7 @@ final class AutomationItemTests: XCTestCase {
 
         let pw = refreshed.first { $0.builtinKey == "passwords" }!
         XCTAssertEqual(pw.id, keptID)
-        XCTAssertTrue(pw.enabled)
+        XCTAssertFalse(pw.enabled)
         XCTAssertTrue(pw.bundleIDs.contains("com.apple.Safari"))
         // 自定义项原样保留
         XCTAssertEqual(refreshed.first { $0.builtinKey == nil }, custom)
@@ -128,13 +129,13 @@ final class AutomationItemTests: XCTestCase {
         XCTAssertEqual(su.secretService, "com.immurok.password")
         XCTAssertTrue(su.usesLoginPassword)
         XCTAssertFalse(su.isTouchIDAutoFill)
-        XCTAssertFalse(su.enabled)
+        XCTAssertTrue(su.enabled)
         XCTAssertTrue(su.isValid)
-        // 老存盘（无该条目）刷新后紧跟 Touch ID auto-fill 插入，默认关闭。
+        // 老存盘（无该条目）刷新后紧跟 Touch ID auto-fill 插入，默认开启。
         let refreshed = AutomationItem.refreshingBuiltinIdentity(items.filter { $0.builtinKey != AutomationItem.softwareUpdateBuiltinKey })
         let keys = refreshed.map { $0.builtinKey! }
         XCTAssertEqual(keys.firstIndex(of: "softwareupdate"), keys.firstIndex(of: "touchid")! + 1)
-        XCTAssertEqual(refreshed.first { $0.builtinKey == "softwareupdate" }?.enabled, false)
+        XCTAssertEqual(refreshed.first { $0.builtinKey == "softwareupdate" }?.enabled, true)
     }
 
     func testRefreshDropsRetiredBuiltinItems() {

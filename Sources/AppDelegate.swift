@@ -999,7 +999,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor @discardableResult
     private func injectAutomationSecret(item: AutomationItem, field: AXUIElement, sheet: AXUIElement) -> Bool {
         // A stale target consumes this touch. Falling through could authorize a different dialog.
-        if case .noSecret = AutomationInjection.injectSecret(item: item, field: field, sheet: sheet) { return false }
+        if case .noSecret = AutomationInjection.injectSecret(item: item, field: field, sheet: sheet) {
+            // Built-in login-password targets may be enabled before password setup.
+            // Consume the touch so it cannot submit an empty password to the same dialog.
+            return item.usesLoginPassword
+        }
         lastAuthFlowAt = Date()
         return true
     }

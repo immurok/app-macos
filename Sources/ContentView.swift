@@ -36,6 +36,7 @@ struct ContentView: View {
     @ObservedObject var viewModel: AppViewModel
     @ObservedObject var setupManager = SetupManager.shared
     @ObservedObject var localization = LocalizationManager.shared
+    @AppStorage("immurok.settingsWindowPinned") private var isPinned = false
     @State private var selectedTab: SettingsTab = .device
 
     private let tabBarHeight: CGFloat = 70
@@ -61,6 +62,14 @@ struct ContentView: View {
         .id(localization.currentLanguage)  // Force view rebuild on language change
         // 设置窗口一关，收回 Automation 测试许可（测试不过指纹，只给刚设完密码的这一次窗口）。
         .background(WindowCloseObserver { AutomationTester.shared.revokeAll() })
+        .background(WindowLevelSetter(level: isPinned ? .floating : .normal))
+        .toolbar {
+            if #available(macOS 26, *) {
+                windowPinItem.sharedBackgroundVisibility(.hidden)
+            } else {
+                windowPinItem
+            }
+        }
         .onAppear {
             setupManager.refreshStatus()
             // 正在编辑 Automation 条目时打开/重建窗口，停在 Automation tab 直接显示编辑器，
@@ -74,6 +83,28 @@ struct ContentView: View {
             // 编辑 Automation 期间，任何打开设置窗口的入口都停在 Automation，不切走。
             selectedTab = (viewModel.editingAutomationItem != nil) ? .automation : tab
             viewModel.pendingSettingsTab = nil
+        }
+    }
+
+    private var windowPinItem: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                isPinned.toggle()
+            } label: {
+                Label {
+                    Text("window.keepOnTop".localized)
+                } icon: {
+                    Image(systemName: "pin.fill")
+                        .foregroundStyle(.primary)
+                        .rotationEffect(.degrees(isPinned ? 0 : 45))
+                }
+                .labelStyle(.iconOnly)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isPinned ? .isSelected : [])
+            .help("window.keepOnTop".localized)
         }
     }
 

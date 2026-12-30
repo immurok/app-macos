@@ -11,8 +11,10 @@ import Foundation
 /// 读到同一默认值，两侧永远一致。所有默认为 true 的开关必须在这里注册；
 /// 默认 false 的 key 与 `bool(forKey:)` 的缺省语义一致，无需登记。
 enum AppDefaults {
-    static func register() {
-        UserDefaults.standard.register(defaults: [
+    static func register(in defaults: UserDefaults = .standard) {
+        defaults.register(defaults: [
+            "immurok.sudoAuthEnabled": true,
+            "immurok.authorizationEnabled": true,
             "immurok.screenUnlockEnabled": true,
             "immurok.passwordsFillEnabled": true,
             "immurok.sshAgentEnabled": true,

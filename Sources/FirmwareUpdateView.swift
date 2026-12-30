@@ -6,13 +6,30 @@ import FirmwareUpdateKit
 /// SwiftUI 的 Window 没有直接设 level 的 API，借 NSViewRepresentable 抓宿主窗口。
 struct WindowLevelSetter: NSViewRepresentable {
     let level: NSWindow.Level
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        DispatchQueue.main.async { [weak v] in v?.window?.level = level }
-        return v
+    func makeNSView(context: Context) -> LevelView {
+        let view = LevelView()
+        view.desiredLevel = level
+        return view
     }
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { [weak nsView] in nsView?.window?.level = level }
+
+    func updateNSView(_ view: LevelView, context: Context) {
+        view.desiredLevel = level
+    }
+
+    final class LevelView: NSView {
+        var desiredLevel: NSWindow.Level = .normal {
+            didSet { applyLevel() }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyLevel()
+        }
+
+        private func applyLevel() {
+            guard let window, window.level != desiredLevel else { return }
+            window.level = desiredLevel
+        }
     }
 }
 

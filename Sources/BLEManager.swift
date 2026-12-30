@@ -53,9 +53,6 @@ enum ImmurokCommand: UInt8 {
     // 指纹诊断模式（固件 1.9.5+）。载荷 [on]，开着时设备用 0x24 通知上报每次
     // 触摸的结局，且不发 0x21（不解锁）。60 秒自动失效，需要续期。
     case fpDiag = 0x14
-    // 指纹识别调节（固件 1.9.6+）。载荷 [op]：0xFF 查询 → [OK][relaxed]；
-    // 0 / 1 关 / 开「提高识别度」（分数门槛 150 → 100），要过指纹门。
-    case fpTune = 0x15
     case fpMatchAck = 0x22
     case pairInit = 0x30
     case pairConfirm = 0x31
@@ -84,8 +81,8 @@ enum ImmurokCommand: UInt8 {
 /// 诊断模式下设备上报的一次触摸结局：[0x24][code][ack][slot][score:2 LE][ms:2 LE]
 struct FingerprintDiagEvent {
     enum Outcome: UInt8 {
-        case match = 0        // 命中且分数过线
-        case belowFloor = 1   // 模组说命中，但分数低于固件门槛
+        case match = 0        // Device accepted the match
+        case legacyRejection = 1  // Older firmware declined the sensor match
         case noMatch = 2      // 模组搜索未命中
         case noImage = 3      // 超时没搜成；ack 是最后一次提特征失败的确认码
         case noFinger = 4     // 上电后没看到手指（一碰即走）
@@ -812,44 +809,6 @@ class BLEManager: NSObject {
             let ok = response != nil && response!.count >= 1 && response![0] == ImmurokStatus.ok.rawValue
             NSLog("BLEManager: Cancel enrollment result: %@", ok ? "OK" : "failed")
             completion?(ok)
-        }
-    }
-
-    /// 读「提高识别度」开关（固件 1.9.6+）。主线程回调；nil = 读不到（旧固件、
-    /// 没有指纹或未连接）。
-    func getFingerprintRelaxed(completion: @escaping (Bool?) -> Void) {
-        guard deviceState.isConnected else {
-            DispatchQueue.main.async { completion(nil) }
-            return
-        }
-        sendCommand(.fpTune, payload: [0xFF]) { response in
-            var value: Bool?
-            if let r = response, r.count == 2, r[0] == ImmurokStatus.ok.rawValue {
-                value = r[1] != 0
-            }
-            DispatchQueue.main.async { completion(value) }
-        }
-    }
-
-    /// 开关「提高识别度」。设备要求先过指纹门，流程与删除指纹相同。
-    func setFingerprintRelaxed(_ on: Bool, completion: @escaping (Bool) -> Void) {
-        guard deviceState.isConnected else {
-            completion(false)
-            return
-        }
-        sendCommand(.fpTune, payload: [on ? 1 : 0]) { [weak self] response in
-            guard let status = response?.first else {
-                completion(false)
-                return
-            }
-            if status == ImmurokStatus.waitFingerprint.rawValue {
-                self?.pendingGateCompletion = completion
-                self?.startGateTimeout()
-                DispatchQueue.main.async { NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil) }
-            } else {
-                Task { @MainActor in LogManager.shared.log("FP tune refused: 0x\(String(format: "%02x", status))") }
-                completion(false)
-            }
         }
     }
 

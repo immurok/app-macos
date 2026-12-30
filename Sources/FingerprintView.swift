@@ -503,9 +503,6 @@ class FingerprintViewModel: ObservableObject {
     @Published var enrollmentStatus = ""
     @Published var enrollmentProgress = 0
     @Published var enrollmentTotal = 6  // 设备在登记通知里报：旧固件 6，1.9.6 起 12
-    /// 「提高识别度」开关的当前值。nil = 设备不支持或还没读到，界面不显示开关。
-    @Published var relaxedMatching: Bool?
-    static let relaxedMatchingMinFirmware = FirmwareVersion("1.9.6")!
     @Published var overlapNudge = 0     // bumped on each mode-1 overlap reject → UI shake cue
     /// 刚用旧手指过门、还没开始采集：录入 sheet 显示「验证通过，换成新手指」。
     @Published var enrollHandoff = false
@@ -852,7 +849,6 @@ class FingerprintViewModel: ObservableObject {
 
         isDeviceConnected = bleManager.deviceState.isConnected
         refreshSwitchSlotSupport()
-        refreshRelaxedMatching()
 
         guard isDeviceConnected else {
             NSLog("FingerprintView: device not connected")
@@ -1030,53 +1026,6 @@ class FingerprintViewModel: ObservableObject {
         currentEnrollSlot = nil
         endHandoff()
         bleManager.cancelEnrollment()
-    }
-
-    // MARK: - 提高识别度
-
-    /// 向设备读一次开关状态。旧固件不发这条命令。
-    func refreshRelaxedMatching() {
-        guard bleManager.deviceState.isConnected, let raw = bleManager.firmwareVersion else {
-            relaxedMatching = nil
-            return
-        }
-        let core = raw.split(separator: ".").prefix(3).joined(separator: ".")
-        guard FirmwareVersion(core).map({ $0 >= Self.relaxedMatchingMinFirmware }) ?? false else {
-            relaxedMatching = nil
-            return
-        }
-        bleManager.getFingerprintRelaxed { [weak self] value in
-            self?.relaxedMatching = value
-        }
-    }
-
-    func setRelaxedMatching(_ on: Bool) {
-        guard bleManager.deviceState.isConnected, !gateController.isPresented,
-              relaxedMatching != nil, relaxedMatching != on else { return }
-
-        if on {
-            // 这是降低安全余量的开关，先讲清楚代价再让用户摸指纹确认。
-            let confirm = NSAlert()
-            confirm.messageText = "fingerprint.relaxed.confirm.title".localized
-            confirm.informativeText = "fingerprint.relaxed.confirm.message".localized
-            confirm.addButton(withTitle: "alert.enable".localized)
-            confirm.addButton(withTitle: "alert.cancel".localized)
-            guard confirm.runModalOverSettings() == .alertFirstButtonReturn else { return }
-        }
-
-        gateController.present(title: "fingerprint.relaxed.gate.title".localized)
-        bleManager.setFingerprintRelaxed(on) { [weak self] success in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                LogManager.shared.log("FP relaxed matching -> \(on ? "on" : "off"): \(success ? "ok" : "failed")")
-                if success {
-                    self.gateController.reportSuccess()
-                    self.relaxedMatching = on
-                } else {
-                    self.gateController.reportFailed()
-                }
-            }
-        }
     }
 
     func testFingerprint() {

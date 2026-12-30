@@ -57,67 +57,57 @@ if [ -z "${DEVELOPER_DIR:-}" ]; then
     esac
 fi
 
-# Find and select a signing identity from Keychain
+# Pin the exact certificate. Older checkouts stored the identity's display name.
 select_sign_identity() {
-    if [ -n "$SIGN_IDENTITY" ]; then
-        return
-    fi
+    if [ -n "$SIGN_IDENTITY" ]; then return; fi
 
-    # Check saved identity
     local saved_id_file="$SCRIPT_DIR/.sign-identity"
-    if [ -f "$saved_id_file" ]; then
-        SIGN_IDENTITY="$(cat "$saved_id_file")"
-        # Verify it still exists
-        if security find-identity -v -p codesigning | grep -qF "$SIGN_IDENTITY"; then
-            log_info "Using saved signing identity: $SIGN_IDENTITY"
-            return
-        else
-            log_warn "Saved identity no longer valid, re-selecting..."
-            rm -f "$saved_id_file"
-        fi
-    fi
-
-    # List available identities
-    local identities=()
+    local saved="" line hash name i choice chosen=0
+    local record='^[[:space:]]*[0-9]+\)[[:space:]]+([[:xdigit:]]{40})[[:space:]]+"(.*)"$'
+    local hashes=() names=() matches=()
+    if [ -f "$saved_id_file" ]; then saved=$(cat "$saved_id_file"); fi
     while IFS= read -r line; do
-        # Extract the quoted identity name
-        local name
-        name=$(echo "$line" | sed 's/.*"\(.*\)".*/\1/')
-        if [ -n "$name" ]; then
-            identities+=("$name")
+        [[ "$line" =~ $record ]] || continue
+        hash="${BASH_REMATCH[1]}"
+        name="${BASH_REMATCH[2]}"
+        if [[ "$saved" == "$hash" || "$saved" == "$name" ]]; then
+            matches+=("${#hashes[@]}")
         fi
-    done < <(security find-identity -v -p codesigning | grep -v "^$" | grep -v "valid identities found")
+        hashes+=("$hash")
+        names+=("$name")
+    done < <(security find-identity -v -p codesigning)
 
-    if [ ${#identities[@]} -eq 0 ]; then
-        log_error "No codesigning identities found in Keychain."
-        log_error "Install a certificate from Xcode > Settings > Accounts > Manage Certificates."
-        exit 1
-    fi
-
-    if [ ${#identities[@]} -eq 1 ]; then
-        SIGN_IDENTITY="${identities[0]}"
-        log_info "Using signing identity: $SIGN_IDENTITY"
-    else
-        echo ""
-        echo -e "${CYAN}Available signing identities:${NC}"
-        for i in "${!identities[@]}"; do
-            echo "  $((i + 1))) ${identities[$i]}"
+    if [ -f "$saved_id_file" ]; then
+        if [ "${#matches[@]}" -ne 1 ]; then
+            log_error "Pinned signing identity '$saved' is unavailable or ambiguous. Restore the certificate and private key or explicitly update $saved_id_file."
+            return 1
+        fi
+        chosen=${matches[0]}
+    elif [ "${#hashes[@]}" -eq 0 ]; then
+        log_error "No valid code signing identity in Keychain."
+        return 1
+    elif [ "${#hashes[@]}" -gt 1 ]; then
+        echo "Available signing identities:"
+        for i in "${!hashes[@]}"; do
+            echo "  $((i + 1))) ${names[i]} (${hashes[i]})"
         done
-        echo ""
         while true; do
-            read -rp "Select identity [1-${#identities[@]}]: " choice
-            if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le ${#identities[@]} ]; then
-                SIGN_IDENTITY="${identities[$((choice - 1))]}"
+            read -rp "Select identity [1-${#hashes[@]}]: " choice || return 1
+            if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && ((choice <= ${#hashes[@]})); then
+                chosen=$((choice - 1))
                 break
             fi
-            echo "Invalid choice. Try again."
         done
-        log_info "Selected: $SIGN_IDENTITY"
     fi
 
-    # Save for next time
-    echo "$SIGN_IDENTITY" > "$saved_id_file"
-    log_info "Saved identity to $saved_id_file"
+    SIGN_IDENTITY=${hashes[chosen]}
+    if [ "$saved" != "$SIGN_IDENTITY" ]; then
+        local pin_tmp
+        pin_tmp=$(mktemp "${saved_id_file}.XXXXXX")
+        printf '%s\n' "$SIGN_IDENTITY" > "$pin_tmp"
+        mv "$pin_tmp" "$saved_id_file"
+    fi
+    log_info "Using pinned signing identity: ${names[chosen]} ($SIGN_IDENTITY)"
 }
 
 # Build firmware
@@ -153,7 +143,7 @@ build_pam_pkg() {
 
 # Build app (Menu Bar App with integrated BLE/PAM)
 build_app() {
-    log_info "Building app (v4.0 - Menu Bar) [universal arm64 + x86_64]..."
+    log_info "Building macOS app ($APP_ARCH)..."
     cd "$SCRIPT_DIR"
 
     # imk 的版本号是编译进去的常量，必须在 swift build 之前从 app 的
@@ -173,20 +163,24 @@ build_app() {
         extra+=(-Xswiftc -DTEST_HOOKS)
         log_warn "TEST_HOOKS build: TEST:* control plane compiled in — do not ship"
     fi
-    swift build -c release --arch arm64 "${extra[@]}"
-    swift build -c release --arch x86_64 "${extra[@]}"
-    mkdir -p .build/universal/release
-    lipo -create -output .build/universal/release/immurokApp \
-        .build/arm64-apple-macosx/release/immurokApp \
-        .build/x86_64-apple-macosx/release/immurokApp
-    lipo -create -output .build/universal/release/imk \
-        .build/arm64-apple-macosx/release/imk \
-        .build/x86_64-apple-macosx/release/imk
-    log_info "App build complete (universal: $(lipo -archs .build/universal/release/immurokApp))"
+    if [ "$APP_ARCH" = universal ]; then
+        swift build -c release --arch arm64 "${extra[@]}"
+        swift build -c release --arch x86_64 "${extra[@]}"
+        mkdir -p "$APP_BUILD_DIR"
+        for product in immurokApp imk; do
+            lipo -create -output "$APP_BUILD_DIR/$product" \
+                ".build/arm64-apple-macosx/release/$product" \
+                ".build/x86_64-apple-macosx/release/$product"
+        done
+    else
+        swift build -c release --arch "$APP_ARCH" "${extra[@]}"
+    fi
+    log_info "App build complete: $(lipo -archs "$APP_BUILD_DIR/immurokApp")"
 }
 
 # Assemble + sign the app bundle (no sudo needed) — shared by sign_deploy / agent_deploy
 prepare_bundle() {
+    select_sign_identity
     log_info "Preparing app bundle..."
     cd "$SCRIPT_DIR"
 
@@ -194,8 +188,7 @@ prepare_bundle() {
     mkdir -p immurok.app/Contents/{MacOS,Resources}
 
     # Copy executable (must be named "immurok" per Info.plist).
-    # Source is the lipo'd universal binary from build_app.
-    cp .build/universal/release/immurokApp immurok.app/Contents/MacOS/immurok
+    cp "$APP_BUILD_DIR/immurokApp" immurok.app/Contents/MacOS/immurok
 
     # Copy Info.plist
     cp Resources/Info.plist immurok.app/Contents/
@@ -277,7 +270,6 @@ prepare_bundle() {
         log_info "Localization files bundled in app Resources"
     fi
 
-    select_sign_identity
     log_info "Signing app with: $SIGN_IDENTITY"
     codesign --force --deep --sign "$SIGN_IDENTITY" \
         --entitlements immurok.entitlements \
@@ -309,10 +301,10 @@ sign_deploy() {
     log_info "App deployed to /Applications/immurok.app"
 
     # Install imk CLI
-    if [ -f ".build/universal/release/imk" ]; then
+    if [ -f "$APP_BUILD_DIR/imk" ]; then
         log_info "Installing imk CLI to /usr/local/bin..."
         sudo mkdir -p /usr/local/bin
-        sudo cp .build/universal/release/imk /usr/local/bin/imk
+        sudo cp "$APP_BUILD_DIR/imk" /usr/local/bin/imk
         sudo chmod 755 /usr/local/bin/imk
         log_info "imk CLI installed"
     fi
@@ -344,7 +336,7 @@ agent_deploy() {
         rm -rf /Applications/immurok.app
         cp -R '$SCRIPT_DIR/immurok.app' /Applications/
         mkdir -p /usr/local/bin
-        cp '$SCRIPT_DIR/.build/universal/release/imk' /usr/local/bin/imk
+        cp '$SCRIPT_DIR/$APP_BUILD_DIR/imk' /usr/local/bin/imk
         chmod 755 /usr/local/bin/imk
         echo DEPLOY_OK
     " 2>&1) || true
@@ -365,6 +357,7 @@ DO_FIRMWARE=false
 DO_FLASH=false
 DO_PAM=false
 DO_APP=false
+APP_ARCH=universal
 DO_SIGN=false
 DO_AGENT=false
 DO_ALL=false
@@ -384,6 +377,13 @@ while [[ $# -gt 0 ]]; do
         --firmware-only)
             DO_FIRMWARE=true
             shift
+            ;;
+        --arch)
+            case "${2:-}" in
+                x86_64|arm64|universal) APP_ARCH=$2 ;;
+                *) log_error "--arch requires x86_64, arm64 or universal"; exit 1 ;;
+            esac
+            shift 2
             ;;
         -p|--pam)
             DO_PAM=true
@@ -417,6 +417,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --firmware-only   Build firmware without flashing"
             echo "  -p, --pam         Build PAM module"
             echo "  -a, --app         Build app"
+            echo "  --arch ARCH        App architecture: x86_64, arm64 or universal (default)"
             echo "  -s, --sign        Sign and deploy to /Applications"
             echo "  --agent           Sign and deploy via imk single-sudo (for AI agents)"
             echo "  -t, --test-hooks  Compile TEST:* hooks into the app (devtest only, never ship)"
@@ -430,6 +431,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+APP_BUILD_DIR=".build/universal/release"
+if [ "$APP_ARCH" != universal ]; then
+    APP_BUILD_DIR=".build/$APP_ARCH-apple-macosx/release"
+fi
 
 # Execute based on options
 if $DO_ALL; then

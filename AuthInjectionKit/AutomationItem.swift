@@ -3,6 +3,7 @@ import Foundation
 public enum TargetKind: String, Codable { case app, browserExtension }
 
 public enum SubmitStrategy: String, Codable {
+    case pressButton
     case generic        // Apple 原生框：AXDefaultButton / 几何主按钮 / Return
     case rightArrow     // 1Password：密码框右侧同行箭头，合成鼠标点击
     case belowButton    // Bitwarden：密码框正下方整宽按钮，合成鼠标点击
@@ -23,6 +24,7 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
     public var urlFragment: String?
     public var fieldAXIdentifier: String?
     public var submitStrategy: SubmitStrategy
+    public var buttonTarget: ButtonTarget?
 
     public init(id: UUID, name: String, enabled: Bool, builtinKey: String?,
                 targetKind: TargetKind, bundleIDs: [String], signing: SigningRequirement,
@@ -80,12 +82,12 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
 
     /// bundleIDs 非空且每个都能通过身份校验（防 requirement 串注入）。
     public var isValid: Bool {
-        guard !bundleIDs.isEmpty else { return false }
+        guard !bundleIDs.isEmpty, submitStrategy != .pressButton || buttonTarget?.isValid == true else { return false }
         return bundleIDs.allSatisfy { signing.validatedRequirementString(bundleID: $0) != nil }
     }
 
     /// 用 builtinDefaults 刷新存盘条目里内置项的身份字段（bundleIDs/signing/策略等），
-    /// 保留用户态（id、enabled）；自定义项原样保留；存盘缺失的内置项补上（enabled=false）。
+    /// 保留用户态（id、enabled）；自定义项原样保留；存盘缺失的内置项补上。
     /// 内置项身份本就只读，这保证升级后新覆盖面（如 Passwords 加 Safari）对老安装生效。
     public static func refreshingBuiltinIdentity(_ stored: [AutomationItem]) -> [AutomationItem] {
         let defaults = Dictionary(uniqueKeysWithValues: builtinDefaults().map { ($0.builtinKey!, $0) })
@@ -121,7 +123,7 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
             extensionOrigin: nil, urlFragment: nil, fieldAXIdentifier: nil, submitStrategy: .generic)
     }
 
-    /// 内置条目（enabled 默认 false，迁移时按旧开关覆盖）。
+    /// 内置条目（迁移时保留已存的开关选择）。
     public static func builtinDefaults() -> [AutomationItem] {
         [
             AutomationItem(id: UUID(), name: "App Store", enabled: false, builtinKey: "appstore",
@@ -131,7 +133,7 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
             // com.apple.Safari：Safari 内的 Passwords 解锁 sheet（设置 → 密码等）密码框属主是
             // Safari 进程本身。网页密码框同属 Safari，靠 AuthContextDetector 的
             // "原生 sheet 且不在 AXWebArea 内"硬化判据区分，绝不注入网页字段。
-            AutomationItem(id: UUID(), name: "Passwords", enabled: false, builtinKey: "passwords",
+            AutomationItem(id: UUID(), name: "Passwords", enabled: true, builtinKey: "passwords",
                 targetKind: .app,
                 // com.apple.AuthenticationServices.Helper：第三方浏览器（Chrome 等）用 Apple Passwords 里的
                 // 通行密钥登录时，「输入电脑账户密码」那个 sheet 的密码框属主。sheet 本身挂在浏览器窗口上
@@ -141,12 +143,12 @@ public struct AutomationItem: Codable, Identifiable, Equatable {
                 signing: .applePlatform, extensionOrigin: nil, urlFragment: nil,
                 fieldAXIdentifier: nil, submitStrategy: .generic),
             // 系统 Touch ID 认证框（coreautha）：按「使用密码…」→ 注入登录密码 → 提交。
-            AutomationItem(id: UUID(), name: "Touch ID auto-fill", enabled: false, builtinKey: touchIDBuiltinKey,
+            AutomationItem(id: UUID(), name: "Touch ID auto-fill", enabled: true, builtinKey: touchIDBuiltinKey,
                 targetKind: .app, bundleIDs: [localAuthUIAgentBundleID],
                 signing: .applePlatform, extensionOrigin: nil, urlFragment: nil,
                 fieldAXIdentifier: nil, submitStrategy: .generic),
             // 软件更新安装授权 sheet：密码框属主是设置扩展进程，注入登录密码后按 OK。
-            AutomationItem(id: UUID(), name: "Software Update", enabled: false, builtinKey: softwareUpdateBuiltinKey,
+            AutomationItem(id: UUID(), name: "Software Update", enabled: true, builtinKey: softwareUpdateBuiltinKey,
                 targetKind: .app, bundleIDs: [softwareUpdateExtensionBundleID],
                 signing: .applePlatform, extensionOrigin: nil, urlFragment: nil,
                 fieldAXIdentifier: nil, submitStrategy: .generic),

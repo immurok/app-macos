@@ -456,24 +456,6 @@ struct DeviceTabView: View {
 
                             LEDLegendView()
                         }
-
-                        // 「提高识别度」（固件 1.9.6+）：把分数门槛从 150 放到 100。
-                        // 设备不支持或没有指纹时读不到状态，整行不显示。
-                        if let relaxed = fpViewModel.relaxedMatching {
-                            Toggle(isOn: Binding(get: { relaxed },
-                                                 set: { fpViewModel.setRelaxedMatching($0) })) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("fingerprint.relaxed.title".localized)
-                                    Text("fingerprint.relaxed.detail".localized)
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                            .disabled(!fpViewModel.isDeviceConnected || fpViewModel.gateController.isPresented)
-                        }
                     }
                     .padding(4)
                 }
@@ -2045,8 +2027,8 @@ struct PermissionsTabView: View {
     // Feature toggles stored in UserDefaults
     @AppStorage("immurok.screenUnlockEnabled") private var screenUnlockEnabled = true
     @AppStorage("immurok.screenLockEnabled") private var screenLockEnabled = false
-    @AppStorage("immurok.sudoAuthEnabled") private var sudoAuthEnabled = false
-    @AppStorage("immurok.authorizationEnabled") private var authorizationEnabled = false
+    @AppStorage("immurok.sudoAuthEnabled") private var sudoAuthEnabled = true
+    @AppStorage("immurok.authorizationEnabled") private var authorizationEnabled = true
     @AppStorage("immurok.sshAgentEnabled") private var sshAgentEnabled = true
     @AppStorage("immurok.cliEnabled") private var cliEnabled = true
     @AppStorage("immurok.quickFillEnabled") private var quickFillEnabled = true
@@ -2695,6 +2677,7 @@ struct HotkeyRecorderButton: View {
 struct StatusSectionView: View {
     @ObservedObject var viewModel: AppViewModel
     @ObservedObject var setupManager: SetupManager
+    let openLogDirectory: () -> Void
     @State private var isAutoStartEnabled = false
 
     var body: some View {
@@ -2782,6 +2765,21 @@ struct StatusSectionView: View {
                         ) {
                             enableAutoStart()
                         }
+                        Divider()
+
+                        Button(action: openLogDirectory) {
+                            HStack {
+                                Text("about.logs.folder".localized)
+                                Spacer()
+                                Image(systemName: "folder")
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -2942,7 +2940,9 @@ struct AboutTabView: View {
             if showLogs {
                 LogTextView(entries: logManager.entries)
             } else {
-                StatusSectionView(viewModel: viewModel, setupManager: setupManager)
+                StatusSectionView(viewModel: viewModel, setupManager: setupManager) {
+                    Task { await openLogDirectory() }
+                }
             }
 
             Divider()
@@ -2989,7 +2989,6 @@ struct AboutTabView: View {
 
                 Spacer()
 
-                // Right side: Clear log（仅日志视图）+ Status/Log 切换 + Uninstall
                 if showLogs {
                     #if UNLOCK_DIAGNOSTICS
                     Button("Unlock diagnostics…") { showUnlockDiagnostics = true }
@@ -3041,6 +3040,16 @@ struct AboutTabView: View {
             }
         } message: {
             Text("about.uninstall.message".localized)
+        }
+    }
+
+    private func openLogDirectory() async {
+        let directory = FileLogger.logDirectory
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            _ = try await NSWorkspace.shared.open(directory, configuration: .init())
+        } catch {
+            showAlert(title: "about.logs.folder".localized, message: error.localizedDescription)
         }
     }
 

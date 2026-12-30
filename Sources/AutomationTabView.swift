@@ -193,7 +193,7 @@ private struct AutomationRow: View {
 
     /// 模拟一次指纹触摸，只测这一个条目。不需要设备：没连接、没配对、没录指纹都能用。
     /// 测试不过指纹，所以只在刚设完密码的这次窗口里提供。
-    /// 条目要先启用（启用即保证已存密码）。
+    /// Requires an enabled item and a password set during the current settings session.
     @ViewBuilder private var testButton: some View {
         if tester.isRunning(item) {
             pillButton("stop.fill", title: "alert.cancel".localized,

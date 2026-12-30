@@ -5,6 +5,7 @@ import AuthInjectionKit
 
 /// 准星拾取到的目标身份。
 struct PickedTarget {
+    let field: AXUIElement
     var bundleID: String
     var appName: String
     var signing: SigningRequirement
@@ -18,8 +19,8 @@ struct PickedTarget {
 /// 左键确认采集身份（bundleID + 代码签名 + 密码框 AXIdentifier + 浏览器扩展 URL），
 /// 右键 / Esc 取消。不铺全屏遮罩（否则 AXUIElementCopyElementAtPosition 会命中遮罩自身）。
 ///
-/// 只有可注入的密码框才能选定（判据见 `PickEligibility`，与运行时检测对齐）：悬停时可选的
-/// 标绿、不可选的标红并写明原因；在不可选的位置点左键不采集、不退出，继续拾取。
+/// Password selection uses PickEligibility. Button selection checks AXPress and the field’s scope.
+/// Invalid clicks keep the picker active.
 final class TargetPicker {
     /// 拾取期间强引用自己，防止临时创建的实例（TargetPicker().pick{...}）被 ARC 提前释放，
     /// 否则 event tap 回调 takeUnretainedValue 会访问已释放对象（hover 失效 + 左键崩溃）。
@@ -30,6 +31,10 @@ final class TargetPicker {
     private var overlay: NSWindow?
     private var highlightView: HighlightView?
     private var completion: ((PickedTarget?) -> Void)?
+    private var buttonItem: AutomationItem?
+    private var pickedField: AXUIElement?
+    private var selectedButton: ButtonTarget?
+    private var lastButtonHit: AXUIElement?
     private var hiddenWindows: [NSWindow] = []
     private var cursorPushed = false
     private let systemWide = AXUIElementCreateSystemWide()
@@ -45,6 +50,12 @@ final class TargetPicker {
         let frame: CGRect?
         let appName: String
         let verdict: PickEligibility
+    }
+
+    func pickButton(for item: AutomationItem, field: AXUIElement?, completion: @escaping (ButtonTarget?) -> Void) {
+        buttonItem = item
+        pickedField = field
+        pick { [weak self] _ in completion(self?.selectedButton) }
     }
 
     /// 在主线程调用；完成回调回主线程。
@@ -121,12 +132,69 @@ final class TargetPicker {
     }
 
     private func updateHighlight(at point: CGPoint) {
+        if buttonItem != nil {
+            highlightButton(at: point)
+            return
+        }
         guard let p = probe(at: point) else { highlightView?.update(frame: nil, text: nil, ok: false); return }
         let ok = p.verdict == .eligible
         highlightView?.update(frame: p.frame, text: "\(p.appName) · \(Self.hint(for: p.verdict))", ok: ok)
     }
 
+    private func highlightButton(at point: CGPoint, confirm: Bool = false) {
+        guard let item = buttonItem, let hit = element(at: point) else {
+            lastButtonHit = nil
+            highlightView?.update(frame: nil, text: nil, ok: false)
+            return
+        }
+        if !confirm, let lastButtonHit, CFEqual(lastButtonHit, hit) { return }
+        lastButtonHit = hit
+        var node = hit
+        func reject() {
+            highlightView?.update(frame: axFrame(of: node), text: "automation.button.invalid".localized, ok: false)
+            if confirm { NSSound.beep() }
+        }
+        guard let owner = pid(of: hit), let bundle = NSRunningApplication(processIdentifier: owner)?.bundleIdentifier,
+              item.matches(bundleID: bundle), let scope = AXButtonTarget.scope(of: hit) else { return reject() }
+        if let field = pickedField {
+            guard let original = AXButtonTarget.scope(of: field), CFEqual(original, scope) else { return reject() }
+        }
+        if item.targetKind == .browserExtension {
+            guard let info = webExtensionInfo(of: hit), info.origin == item.extensionOrigin,
+                  info.fragment == item.urlFragment else { return reject() }
+        }
+        // Hit testing can return the icon or text inside a pressable control.
+        for _ in 0..<10 {
+            guard !CFEqual(node, scope), let role = role(of: node), !isSecureField(node) else { return reject() }
+            if AXButtonTarget.supportsPress(node) {
+                guard let target = AXButtonTarget.describe(node, role: role) else { return reject() }
+                if confirm {
+                    guard InjectionWhitelist.passesSigning(for: item, pid: owner, bundleID: bundle),
+                          let match = AXButtonTarget.resolve(target, in: scope, field: pickedField,
+                                                             fieldID: item.fieldAXIdentifier),
+                          CFEqual(node, match) else { return reject() }
+                    selectedButton = target
+                    finish(with: nil)
+                } else {
+                    highlightView?.update(frame: axFrame(of: node), text: target.label ?? target.identifier, ok: true)
+                }
+                return
+            }
+            guard let next = parent(of: node) else { return reject() }
+            node = next
+        }
+        reject()
+    }
+
     private func confirm(at point: CGPoint) {
+        if buttonItem != nil {
+            // Return from the event tap before scanning the window or checking the signature.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.eventTap != nil else { return }
+                self.highlightButton(at: point, confirm: true)
+            }
+            return
+        }
         // 不可注入的目标不采集也不退出：保持红框和原因，让用户接着找对的位置（Esc / 右键取消）。
         guard let p = probe(at: point), p.verdict == .eligible, let target = capture(element: p.element) else {
             NSSound.beep()
@@ -245,11 +313,11 @@ final class TargetPicker {
         let signing = deriveSigning(pid: p)
         let axID = axIdentifier(of: element)
         if let (origin, frag) = webExtensionInfo(of: element) {
-            return PickedTarget(bundleID: bundleID, appName: appName, signing: signing,
+            return PickedTarget(field: element, bundleID: bundleID, appName: appName, signing: signing,
                 targetKind: .browserExtension, extensionOrigin: origin, urlFragment: frag,
                 fieldAXIdentifier: axID)
         }
-        return PickedTarget(bundleID: bundleID, appName: appName, signing: signing,
+        return PickedTarget(field: element, bundleID: bundleID, appName: appName, signing: signing,
             targetKind: .app, extensionOrigin: nil, urlFragment: nil, fieldAXIdentifier: axID)
     }
 

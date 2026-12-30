@@ -6,6 +6,7 @@ import AuthInjectionKit
 
 struct AutomationEditView: View {
     @State var item: AutomationItem
+    @State private var pickedField: AXUIElement?
     let store: AutomationStore
     @ObservedObject var viewModel: AppViewModel
     let onClose: () -> Void
@@ -29,9 +30,27 @@ struct AutomationEditView: View {
 
             Picker("automation.submitStrategy".localized, selection: $item.submitStrategy) {
                 Text("automation.strategy.generic".localized).tag(SubmitStrategy.generic)
+                Text("automation.strategy.pressButton".localized).tag(SubmitStrategy.pressButton)
                 Text("automation.strategy.rightArrow".localized).tag(SubmitStrategy.rightArrow)
                 Text("automation.strategy.belowButton".localized).tag(SubmitStrategy.belowButton)
                 Text("automation.strategy.appStoreWizard".localized).tag(SubmitStrategy.appStoreWizard)
+            }
+
+            if item.submitStrategy == .pressButton {
+                HStack {
+                    Button {
+                        TargetPicker().pickButton(for: item, field: pickedField) { target in
+                            if let target { item.buttonTarget = target }
+                        }
+                    } label: {
+                        Label("automation.button.target".localized, systemImage: "scope")
+                    }
+                    .disabled(item.bundleIDs.isEmpty)
+                    Text(item.buttonTarget?.label ?? item.buttonTarget?.identifier ?? "automation.button.hint".localized)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                }
             }
 
             Divider()
@@ -93,6 +112,8 @@ struct AutomationEditView: View {
     private func pickTarget() {
         TargetPicker().pick { picked in
             guard let p = picked else { return }
+            pickedField = p.field
+            item.buttonTarget = nil
             item.bundleIDs = [p.bundleID]
             item.signing = p.signing
             item.targetKind = p.targetKind
@@ -100,7 +121,7 @@ struct AutomationEditView: View {
             item.urlFragment = p.urlFragment
             item.fieldAXIdentifier = p.fieldAXIdentifier
             if item.name.isEmpty { item.name = p.appName }
-            if p.targetKind == .browserExtension { item.submitStrategy = .belowButton }
+            if p.targetKind == .browserExtension && item.submitStrategy != .pressButton { item.submitStrategy = .belowButton }
         }
     }
 
@@ -120,6 +141,9 @@ struct AutomationEditView: View {
                                 message: "automation.selectApp.browser.message".localized)
             return
         }
+        pickedField = nil
+        item.fieldAXIdentifier = nil
+        item.buttonTarget = nil
         item.bundleIDs = [bundleID]
         item.targetKind = .app
         item.extensionOrigin = nil
@@ -152,6 +176,7 @@ struct AutomationEditView: View {
     }
 
     private func save() {
+        if item.submitStrategy != .pressButton { item.buttonTarget = nil }
         if isExisting { store.update(item) } else { store.add(item) }
         onClose()
     }

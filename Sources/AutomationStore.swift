@@ -35,11 +35,10 @@ final class AutomationStore: ObservableObject {
         persist()
     }
 
-    /// 不变量：enabled 的条目必须有密码。没密码的条目摸指纹时注入不了，还会落到
-    /// GUI Authorization 的回车 + 预授权兜底里。旧版本存盘、导入、新建都可能带来这种状态，
-    /// 统一在这里关掉。调用方负责 persist（或已持锁）。
+    /// Shared-login items can be selected before the user sets up their Mac password.
+    /// Items with their own credential still require one to stay enabled.
     private func disableItemsWithoutPassword() {
-        for i in items.indices where items[i].enabled
+        for i in items.indices where items[i].enabled && !items[i].usesLoginPassword
             && !ImmurokSecurity.shared.hasSecret(service: items[i].secretService) {
             items[i].enabled = false
         }
@@ -56,17 +55,19 @@ final class AutomationStore: ObservableObject {
         ]
         return AutomationItem.builtinDefaults().map { item in
             var m = item
-            if let key = item.builtinKey, let flag = map[key] { m.enabled = d.bool(forKey: flag) }
+            if let key = item.builtinKey, let flag = map[key], let saved = d.object(forKey: flag) as? Bool {
+                m.enabled = saved
+            }
             return m
         }
     }
 
     /// Touch ID auto-fill 条目首次出现时的初值：此前 coreautha 密码框注入归「GUI Authorization」
-    /// 开关管，开着它的老用户升级后保持可用（没存登录密码的会被 disableItemsWithoutPassword 关掉）。
+    /// 开关管，首次迁移时沿用该偏好。
     private func migrateTouchIDAutoFill() {
-        guard UserDefaults.standard.bool(forKey: "immurok.authorizationEnabled"),
-              let i = items.firstIndex(where: { $0.isTouchIDAutoFill }) else { return }
-        items[i].enabled = true
+        guard let i = items.firstIndex(where: { $0.isTouchIDAutoFill }),
+              let saved = UserDefaults.standard.object(forKey: "immurok.authorizationEnabled") as? Bool else { return }
+        items[i].enabled = saved
     }
 
     private func persist() {
@@ -147,7 +148,7 @@ final class AutomationStore: ObservableObject {
                 ImmurokSecurity.shared.saveSecret(pw, service: item.secretService)
             }
         }
-        // 密码落盘后再收口：导入文件里标了 enabled 却没带密码的条目关掉。
+        // Imported entries with dedicated credentials require a saved password.
         lock.lock(); disableItemsWithoutPassword(); persist(); lock.unlock()
     }
 }
