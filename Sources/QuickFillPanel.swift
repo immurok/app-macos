@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import Combine
 import AuthInjectionKit
@@ -320,7 +321,13 @@ class QuickFillViewModel: ObservableObject {
                         DispatchQueue.main.async {
                             self.stopVerification()
                             if let value = value {
-                                self.pasteAndClose(value)
+                                // API secrets may need real keystrokes (Screen Sharing login
+                                // window: no shared clipboard, Cmd gets lost). See #43.
+                                if entry.category == .api && QuickFillTyping.typeInsteadOfPaste {
+                                    self.typeAndClose(value)
+                                } else {
+                                    self.pasteAndClose(value)
+                                }
                             } else {
                                 self.onDismiss?()
                             }
@@ -431,8 +438,9 @@ class QuickFillViewModel: ObservableObject {
         }
     }
 
-    /// Type OTP code via virtual keyboard (no clipboard, no Enter)
-    private func typeAndClose(_ code: String) {
+    /// Type a value via keyboard events (no clipboard, no Enter). Used for OTP codes
+    /// and, with the "type instead of paste" option, for API secrets.
+    private func typeAndClose(_ value: String) {
         onDismiss?()
 
         let prevApp = previousApp
@@ -440,16 +448,79 @@ class QuickFillViewModel: ObservableObject {
             prevApp?.activate()
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                let src = CGEventSource(stateID: .hidSystemState)
-                for ch in code.utf16 {
-                    let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true)
-                    var c = ch
-                    down?.keyboardSetUnicodeString(stringLength: 1, unicodeString: &c)
-                    down?.post(tap: .cghidEventTap)
-                    let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
-                    up?.post(tap: .cghidEventTap)
+                QuickFillTyping.type(value)
+            }
+        }
+    }
+}
+
+/// Keystroke typing that also works for remote targets (Screen Sharing / VNC).
+/// Characters found in the current keyboard layout are sent as their real keycode,
+/// with Shift/Option pressed as separate key events, because remote sessions ignore
+/// the unicode string and can drop modifier flags that only ride on the event.
+/// Characters not in the layout fall back to a unicode-only event.
+enum QuickFillTyping {
+    static let typeInsteadOfPasteKey = "immurok.quickFillTypeInsteadOfPaste"
+    static var typeInsteadOfPaste: Bool { UserDefaults.standard.bool(forKey: typeInsteadOfPasteKey) }
+
+    struct KeyStroke: Equatable {
+        let keyCode: CGKeyCode
+        let shift: Bool
+        let option: Bool
+    }
+
+    /// Reverse map character -> keystroke for the current keyboard layout.
+    /// ponytail: ignores dead-key sequences (e.g. ^ then e); such characters use the unicode fallback.
+    static func currentLayoutMap() -> [UTF16.CodeUnit: KeyStroke] {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let dataRef = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return [:] }
+        let layoutData = Unmanaged<CFData>.fromOpaque(dataRef).takeUnretainedValue() as Data
+        var map: [UTF16.CodeUnit: KeyStroke] = [:]
+        layoutData.withUnsafeBytes { raw in
+            guard let layout = raw.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return }
+            // Plain keys first, so the simplest stroke wins for each character.
+            for (shift, option) in [(false, false), (true, false), (false, true), (true, true)] {
+                var modifierState: UInt32 = 0
+                if shift { modifierState |= UInt32(shiftKey >> 8) }
+                if option { modifierState |= UInt32(optionKey >> 8) }
+                for keyCode in 0..<128 {
+                    var deadKeyState: UInt32 = 0
+                    var length = 0
+                    var chars = [UniChar](repeating: 0, count: 4)
+                    let status = UCKeyTranslate(layout, UInt16(keyCode), UInt16(kUCKeyActionDown), modifierState,
+                                                UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                                &deadKeyState, chars.count, &length, &chars)
+                    guard status == noErr, length == 1, map[chars[0]] == nil else { continue }
+                    map[chars[0]] = KeyStroke(keyCode: CGKeyCode(keyCode), shift: shift, option: option)
                 }
             }
+        }
+        return map
+    }
+
+    static func type(_ value: String) {
+        let map = currentLayoutMap()
+        let src = CGEventSource(stateID: .hidSystemState)
+        func post(_ keyCode: CGKeyCode, down: Bool, flags: CGEventFlags, unicode: UniChar? = nil) {
+            guard let event = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: down) else { return }
+            event.flags = flags
+            if var c = unicode { event.keyboardSetUnicodeString(stringLength: 1, unicodeString: &c) }
+            event.post(tap: .cghidEventTap)
+            usleep(4000) // remote sessions drop events posted back to back
+        }
+        for ch in value.utf16 {
+            guard let stroke = map[ch] else {
+                post(0, down: true, flags: [], unicode: ch)
+                post(0, down: false, flags: [], unicode: ch)
+                continue
+            }
+            var flags: CGEventFlags = []
+            if stroke.shift { flags.insert(.maskShift); post(CGKeyCode(kVK_Shift), down: true, flags: flags) }
+            if stroke.option { flags.insert(.maskAlternate); post(CGKeyCode(kVK_Option), down: true, flags: flags) }
+            post(stroke.keyCode, down: true, flags: flags, unicode: ch)
+            post(stroke.keyCode, down: false, flags: flags, unicode: ch)
+            if stroke.option { flags.remove(.maskAlternate); post(CGKeyCode(kVK_Option), down: false, flags: flags) }
+            if stroke.shift { flags.remove(.maskShift); post(CGKeyCode(kVK_Shift), down: false, flags: flags) }
         }
     }
 }
