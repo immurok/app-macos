@@ -4,21 +4,75 @@
  * Caches SSH public keys from device in ~/.immurok/ssh_keys.json
  * Private keys never leave the device; only public keys are cached.
  *
- * v2: Device stores full pubkey in SSH entry (112B: name[16]+pubkey[64]+privkey[32]).
- * Sync reads entry via KEY_READ only — avoids KEY_GETPUB callback race with concurrent commands.
+ * Legacy P-256 entries store name[16]+pubkey[64]+privkey[32]; extended entries
+ * store the algorithm-specific key material. Sync uses KEY_INFO + KEY_READ.
  */
 
 import Foundation
 import CryptoKit
 import AuthInjectionKit
 
+enum SSHKeyAlgorithm: UInt8, Codable, CaseIterable {
+    case p256 = 0
+    case p384 = 1
+    case ed25519 = 2
+
+    var sshKeyType: String {
+        switch self {
+        case .p256: return "ecdsa-sha2-nistp256"
+        case .p384: return "ecdsa-sha2-nistp384"
+        case .ed25519: return "ssh-ed25519"
+        }
+    }
+
+    var publicKeySize: Int {
+        switch self {
+        case .p256: return 64
+        case .p384: return 96
+        case .ed25519: return 32
+        }
+    }
+}
+
 // MARK: - Cache Entry
 
 struct SSHKeyCacheEntry: Codable {
     let index: Int           // Device-side keystore idx
     let name: String         // 16B name from device
-    let publicKeyBlob: Data  // 104B SSH public key blob (ecdsa-sha2-nistp256)
+    let publicKeyBlob: Data  // SSH wire-format public key blob
     let fingerprint: String  // SHA256:base64 fingerprint (of SSH blob)
+    let algorithm: SSHKeyAlgorithm
+
+    init(index: Int, name: String, publicKeyBlob: Data, fingerprint: String,
+         algorithm: SSHKeyAlgorithm = .p256) {
+        self.index = index
+        self.name = name
+        self.publicKeyBlob = publicKeyBlob
+        self.fingerprint = fingerprint
+        self.algorithm = algorithm
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case index, name, publicKeyBlob, fingerprint, algorithm
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = try container.decode(Int.self, forKey: .index)
+        name = try container.decode(String.self, forKey: .name)
+        publicKeyBlob = try container.decode(Data.self, forKey: .publicKeyBlob)
+        fingerprint = try container.decode(String.self, forKey: .fingerprint)
+        algorithm = try container.decodeIfPresent(SSHKeyAlgorithm.self, forKey: .algorithm) ?? .p256
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(index, forKey: .index)
+        try container.encode(name, forKey: .name)
+        try container.encode(publicKeyBlob, forKey: .publicKeyBlob)
+        try container.encode(fingerprint, forKey: .fingerprint)
+        try container.encode(algorithm, forKey: .algorithm)
+    }
 }
 
 /// On-disk cache wrapper that pairs entries with the firmware digest used to
@@ -69,7 +123,7 @@ class SSHKeyCache {
     /// Sync cache with device. First fetches (count, checksum) — short BLE
     /// round-trip — and only does the full per-entry KEY_READ chain if the
     /// digest doesn't match what we already have on disk.
-    func sync(completion: @escaping () -> Void) {
+    func sync(force: Bool = false, completion: @escaping () -> Void) {
         let ble = BLEManager.shared
         guard ble.deviceState.isConnected else {
             completion()
@@ -79,7 +133,7 @@ class SSHKeyCache {
         // Mid-maintenance the digest is guaranteed stale and a full refetch
         // would interleave with the mutation batch — serve current cache.
         // (Same guard as KeyNameCache.syncCategory.)
-        if DeviceActivityCoordinator.shared.currentActivity == .keystoreMaintenance {
+        if !force && DeviceActivityCoordinator.shared.currentActivity == .keystoreMaintenance {
             NSLog("SSHKeyCache: maintenance in flight, skip sync")
             completion()
             return
@@ -124,6 +178,15 @@ class SSHKeyCache {
         }
     }
 
+    /// Invalidate the digest after a firmware mutation whose index movement is
+    /// algorithm-specific. A subsequent sync must fetch the complete list.
+    func invalidate() {
+        lock.lock()
+        _checksum = 0
+        lock.unlock()
+        saveToDisk()
+    }
+
     /// Mirror the firmware's swap-delete locally: remove entry at deletedIdx,
     /// remap the entry that held the previous max index (count-1) to occupy
     /// the freed slot. Caller must call setChecksum after with the new
@@ -139,7 +202,8 @@ class SSHKeyCache {
                 let e = _entries[i]
                 _entries[i] = SSHKeyCacheEntry(
                     index: deletedIdx, name: e.name,
-                    publicKeyBlob: e.publicKeyBlob, fingerprint: e.fingerprint
+                    publicKeyBlob: e.publicKeyBlob, fingerprint: e.fingerprint,
+                    algorithm: e.algorithm
                 )
             }
         }
@@ -196,26 +260,21 @@ class SSHKeyCache {
         entries
     }
 
-    /// Build SSH public key blob for ecdsa-sha2-nistp256
-    /// Input: 64B public key (x||y, big-endian)
-    /// Output: 104B SSH key blob
-    static func buildSSHPublicKeyBlob(publicKey: Data) -> Data {
-        guard publicKey.count == 64 else { return Data() }
-
+    /// Build a canonical SSH identity blob from raw public-key bytes.
+    static func buildSSHPublicKeyBlob(publicKey: Data,
+                                      algorithm: SSHKeyAlgorithm = .p256) -> Data {
+        guard publicKey.count == algorithm.publicKeySize else { return Data() }
         var blob = Data()
-
-        // string "ecdsa-sha2-nistp256"
-        let keyType = "ecdsa-sha2-nistp256"
-        blob.appendSSHString(keyType)
-
-        // string "nistp256"
-        let curveName = "nistp256"
-        blob.appendSSHString(curveName)
-
-        // string 0x04 || x || y (uncompressed point, 65 bytes)
-        var point = Data([0x04])
-        point.append(publicKey)
-        blob.appendSSHString(point)
+        blob.appendSSHString(algorithm.sshKeyType)
+        switch algorithm {
+        case .p256, .p384:
+            blob.appendSSHString(algorithm == .p256 ? "nistp256" : "nistp384")
+            var point = Data([0x04])
+            point.append(publicKey)
+            blob.appendSSHString(point)
+        case .ed25519:
+            blob.appendSSHString(publicKey)
+        }
 
         return blob
     }
@@ -232,7 +291,9 @@ class SSHKeyCache {
     /// Format public key as OpenSSH authorized_keys line
     static func formatOpenSSHPublicKey(blob: Data, comment: String) -> String {
         let b64 = blob.base64EncodedString()
-        return "ecdsa-sha2-nistp256 \(b64) \(comment)"
+        let type = blob.readSSHString(at: 0).flatMap { String(data: $0.0, encoding: .utf8) }
+            ?? "ecdsa-sha2-nistp256"
+        return "\(type) \(b64) \(comment)"
     }
 
     // MARK: - Internal
@@ -263,35 +324,40 @@ class SSHKeyCache {
             return
         }
 
-        // Read full 112B entry via KEY_READ only (no KEY_GETPUB — avoids callback race)
-        // Entry layout: name[16] + pubkey_LE[64] + privkey[32]
-        ble.readKeyEntry(cat: .ssh, idx: UInt8(index)) { [weak self] entryData in
+        ble.sshGetKeyAlgorithm(idx: UInt8(index)) { [weak self] algorithm in
             guard let self = self else {
                 completion(result)
                 return
             }
-
-            var updated = result
-            if let data = entryData, data.count >= 80 {
-                // Extract name (bytes 0-15)
-                let nameData = data[0..<16].prefix(while: { $0 != 0 })
-                let name = String(data: nameData, encoding: .utf8) ?? ""
-
-                // Extract pubkey LE (bytes 16-79), convert to BE
-                let pubkeyLE = data[16..<80]
-                let pubkeyBE = ble.convertEndianness64(pubkeyLE)
-
-                let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: pubkeyBE)
-                let fp = SSHKeyCache.computeFingerprint(blob: blob)
-                updated.append(SSHKeyCacheEntry(
-                    index: index,
-                    name: name,
-                    publicKeyBlob: blob,
-                    fingerprint: fp
-                ))
+            guard let algorithm = algorithm else {
+                self.chainSync(ble: ble, count: count, index: index + 1,
+                               result: result, completion: completion)
+                return
             }
-            self.chainSync(ble: ble, count: count, index: index + 1,
-                          result: updated, completion: completion)
+            ble.readKeyEntry(cat: .ssh, idx: UInt8(index)) { entryData in
+                var updated = result
+                let expected = 16 + algorithm.publicKeySize
+                if let data = entryData, data.count >= expected {
+                    let nameData = data[0..<16].prefix(while: { $0 != 0 })
+                    let name = String(data: nameData, encoding: .utf8) ?? ""
+                    let storedPublicKey = data[16..<expected]
+                    let publicKey: Data
+                    switch algorithm {
+                    case .p256: publicKey = ble.convertEndianness64(storedPublicKey)
+                    case .p384: publicKey = storedPublicKey
+                    case .ed25519: publicKey = storedPublicKey
+                    }
+                    let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: publicKey,
+                                                                 algorithm: algorithm)
+                    updated.append(SSHKeyCacheEntry(
+                        index: index, name: name, publicKeyBlob: blob,
+                        fingerprint: SSHKeyCache.computeFingerprint(blob: blob),
+                        algorithm: algorithm
+                    ))
+                }
+                self.chainSync(ble: ble, count: count, index: index + 1,
+                               result: updated, completion: completion)
+            }
         }
     }
 

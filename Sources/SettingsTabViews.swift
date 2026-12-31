@@ -1140,27 +1140,35 @@ struct KeysTabView: View {
 
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
         input.placeholderString = "my-key"
-        alert.accessoryView = input
+        let algorithmMenu = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 200, height: 26))
+        algorithmMenu.addItems(withTitles: ["P-256", "P-384", "Ed25519"])
+        let accessory = NSStackView(views: [input, algorithmMenu])
+        accessory.orientation = .vertical
+        accessory.spacing = 8
+        alert.accessoryView = accessory
 
         let response = alert.runModalOverSettings()
         guard response == .alertFirstButtonReturn else { return }
 
         let name = input.stringValue.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return }
+        let algorithm: SSHKeyAlgorithm = [.p256, .p384, .ed25519][algorithmMenu.indexOfSelectedItem]
 
         // KEY_GENERATE already has its own FP gate — no need for separate requestAuth()
         let vm = keystoreVM
         vm.isAdding = true
         vm.gateController.successMessage = "ssh.generate.success".localized
-        BLEManager.shared.sshGenerateKey(name: name) { result in
+        BLEManager.shared.sshGenerateKey(name: name, algorithm: algorithm) { result in
             DispatchQueue.main.async {
                 vm.isAdding = false
                 if let result = result {
                     NSLog("SSH key generated: idx=%d", result.idx)
-                    let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: result.publicKey)
+                    let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: result.publicKey,
+                                                                 algorithm: algorithm)
                     let fp = SSHKeyCache.computeFingerprint(blob: blob)
                     SSHKeyCache.shared.addEntry(SSHKeyCacheEntry(
-                        index: result.idx, name: name, publicKeyBlob: blob, fingerprint: fp
+                        index: result.idx, name: name, publicKeyBlob: blob, fingerprint: fp,
+                        algorithm: algorithm
                     ))
                     vm.loadEntries(cat: .ssh)
                     vm.gateController.reportSuccess()

@@ -1,12 +1,12 @@
 import Foundation
 import CryptoKit
 
-/// Parses SSH ECDSA P-256 private key files for import to the device.
+/// Parses supported private-key files for import to the device.
 /// Supports two file formats:
 ///   1) PEM SEC1 / PKCS#8 — `-----BEGIN EC PRIVATE KEY-----` or
-///      `-----BEGIN PRIVATE KEY-----`. Decoded via CryptoKit.
+///      `-----BEGIN PRIVATE KEY-----` for P-256 and P-384 via CryptoKit.
 ///   2) OpenSSH unencrypted — `-----BEGIN OPENSSH PRIVATE KEY-----`.
-///      Decoded via a small custom parser (RFC openssh-keys.h binary layout).
+///      Supports Ed25519, P-256 and P-384 using the OpenSSH binary layout.
 /// Encrypted OpenSSH (passphrase-protected) is rejected with a clear error —
 /// user must run `ssh-keygen -p -N '' -f keyfile` to strip the passphrase first.
 enum SSHKeyImporter {
@@ -17,7 +17,7 @@ enum SSHKeyImporter {
         case unsupportedKeyType(String)  // e.g. "ssh-ed25519", "ssh-rsa"
         case encryptedKey                 // passphrase required, not supported
         case parseFailed(String)
-        case invalidScalar                // privkey scalar fails P-256 sanity check
+        case invalidScalar
 
         /// Surfaced verbatim in an NSAlert (SettingsTabViews.importSSHKey),
         /// so every branch must be localized. The `parseFailed` payload is
@@ -41,12 +41,13 @@ enum SSHKeyImporter {
         }
     }
 
-    /// Result: 32B raw private scalar (P-256). Caller derives pubkey via CryptoKit.
     struct ImportedKey {
-        let privateKeyRaw: Data        // 32 bytes
-        let publicKeyRaw: Data         // 64 bytes (x || y, big-endian)
+        let algorithm: SSHKeyAlgorithm
+        let privateKeyRaw: Data
+        let publicKeyRaw: Data
         var openSSHFingerprint: String {
-            let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: publicKeyRaw)
+            let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: publicKeyRaw,
+                                                         algorithm: algorithm)
             return SSHKeyCache.computeFingerprint(blob: blob)
         }
     }
@@ -74,11 +75,20 @@ enum SSHKeyImporter {
     // MARK: - PEM (SEC1 / PKCS#8) via CryptoKit
 
     private static func parsePEM(text: String) throws -> ImportedKey {
+        if let key = try? P256.Signing.PrivateKey(pemRepresentation: text) {
+            return ImportedKey(algorithm: .p256,
+                               privateKeyRaw: key.rawRepresentation,
+                               publicKeyRaw: key.publicKey.rawRepresentation)
+        }
+        if let key = try? P384.Signing.PrivateKey(pemRepresentation: text) {
+            return ImportedKey(algorithm: .p384,
+                               privateKeyRaw: key.rawRepresentation,
+                               publicKeyRaw: key.publicKey.rawRepresentation)
+        }
         do {
             let key = try P256.Signing.PrivateKey(pemRepresentation: text)
-            // rawRepresentation is the 32-byte scalar; publicKey.rawRepresentation
-            // is 64-byte uncompressed (x || y) big-endian.
             return ImportedKey(
+                algorithm: .p256,
                 privateKeyRaw: key.rawRepresentation,
                 publicKeyRaw: key.publicKey.rawRepresentation
             )
@@ -99,10 +109,7 @@ enum SSHKeyImporter {
     ///   string encrypted_section
     /// For ciphername="none" the encrypted_section is plaintext:
     ///   uint32 check1, uint32 check2 (must match)
-    ///   string keytype               ("ecdsa-sha2-nistp256")
-    ///   string curve                 ("nistp256")
-    ///   string Q                     (uncompressed pubkey, 0x04 || x || y, 65B)
-    ///   string privkey_scalar        (mpint, BE; may be 32 or 33 bytes if high bit set)
+    ///   keytype-specific public and private fields
     ///   string comment
     ///   padding (1, 2, 3, ...)
     private static func parseOpenSSH(text: String) throws -> ImportedKey {
@@ -141,7 +148,8 @@ enum SSHKeyImporter {
         var pp = ByteReader(pubBlob)
         let keyType = try pp.readSSHString()
         let keyTypeStr = String(data: keyType, encoding: .utf8) ?? "?"
-        guard keyTypeStr == "ecdsa-sha2-nistp256" else {
+        guard ["ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ssh-ed25519"]
+            .contains(keyTypeStr) else {
             throw ImportError.unsupportedKeyType(keyTypeStr)
         }
 
@@ -154,62 +162,69 @@ enum SSHKeyImporter {
             throw ImportError.parseFailed("check int mismatch")
         }
         let keyType2 = try pr.readSSHString()
-        guard String(data: keyType2, encoding: .utf8) == "ecdsa-sha2-nistp256" else {
+        guard String(data: keyType2, encoding: .utf8) == keyTypeStr else {
             throw ImportError.parseFailed("inner key type mismatch")
         }
-        let curve = try pr.readSSHString()
-        guard String(data: curve, encoding: .utf8) == "nistp256" else {
-            throw ImportError.parseFailed("curve != nistp256")
+        switch keyTypeStr {
+        case "ssh-ed25519":
+            let publicKey = try pr.readSSHString()
+            let privateKey = try pr.readSSHString()
+            guard publicKey.count == 32, privateKey.count == 64,
+                  privateKey.suffix(32) == publicKey else {
+                throw ImportError.parseFailed("invalid Ed25519 public/private key lengths")
+            }
+            let seed = privateKey.prefix(32)
+            guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed),
+                  key.publicKey.rawRepresentation == publicKey else {
+                throw ImportError.invalidScalar
+            }
+            return ImportedKey(algorithm: .ed25519,
+                               privateKeyRaw: Data(seed), publicKeyRaw: publicKey)
+        case "ecdsa-sha2-nistp256":
+            return try parseECDSA(pr, curveName: "nistp256", algorithm: .p256)
+        default:
+            return try parseECDSA(pr, curveName: "nistp384", algorithm: .p384)
         }
-        // Q: 0x04 || x[32] || y[32] — 65 bytes uncompressed
-        let q = try pr.readSSHString()
-        guard q.count == 65, q.first == 0x04 else {
-            throw ImportError.parseFailed("Q is not in uncompressed 65-byte form")
-        }
-        let publicKeyRaw = q.subdata(in: 1..<65)  // 64B (x || y)
-
-        // Private scalar mpint: BE-encoded, may have leading 0x00 sign byte
-        let scalarRaw = try pr.readSSHString()
-        let privateKeyRaw: Data
-        if scalarRaw.count == 33 && scalarRaw.first == 0x00 {
-            privateKeyRaw = scalarRaw.subdata(in: 1..<33)
-        } else if scalarRaw.count == 32 {
-            privateKeyRaw = scalarRaw
-        } else if scalarRaw.count < 32 {
-            // Short scalar (unusual but possible) — left-pad with zeros to 32B
-            var padded = Data(count: 32 - scalarRaw.count)
-            padded.append(scalarRaw)
-            privateKeyRaw = padded
-        } else {
-            throw ImportError.parseFailed("unexpected private scalar length (\(scalarRaw.count)B)")
-        }
-
-        // Sanity-check by importing into CryptoKit. P256 rejects zero or
-        // out-of-range scalars; we catch that to avoid bricking a slot with
-        // a key the device can never sign with. ALSO verify the derived
-        // pubkey matches the parsed pubkey — catches any byte-order /
-        // parsing bug between scalar and Q before it ends up in flash.
-        guard let priv = try? P256.Signing.PrivateKey(rawRepresentation: privateKeyRaw) else {
-            throw ImportError.invalidScalar
-        }
-        let derivedPub = priv.publicKey.rawRepresentation
-        guard derivedPub == publicKeyRaw else {
-            throw ImportError.parseFailed(
-                "public key derived from the private key does not match the one in the file (parse or endianness bug)"
-            )
-        }
-
-        return ImportedKey(privateKeyRaw: privateKeyRaw, publicKeyRaw: publicKeyRaw)
     }
 
-    /// Same self-check for the PEM path — CryptoKit constructs the key from
-    /// rawRepresentation, but we still want a final assertion that the pair
-    /// is internally consistent (defense-in-depth against a future refactor).
-    private static func validatePair(privateKeyRaw: Data, publicKeyRaw: Data) throws {
-        guard let priv = try? P256.Signing.PrivateKey(rawRepresentation: privateKeyRaw),
-              priv.publicKey.rawRepresentation == publicKeyRaw else {
+    private static func parseECDSA(_ reader: ByteReader, curveName: String,
+                                   algorithm: SSHKeyAlgorithm) throws -> ImportedKey {
+        var pr = reader
+        let curve = try pr.readSSHString()
+        guard String(data: curve, encoding: .utf8) == curveName else {
+            throw ImportError.parseFailed("curve != \(curveName)")
+        }
+        let coordinateSize = algorithm == .p256 ? 32 : 48
+        let q = try pr.readSSHString()
+        guard q.count == 1 + coordinateSize * 2, q.first == 0x04 else {
+            throw ImportError.parseFailed("Q is not in uncompressed form")
+        }
+        let publicKey = q.subdata(in: 1..<q.count)
+        let scalar = try pr.readSSHString()
+        let privateKey: Data
+        if scalar.count == coordinateSize + 1 && scalar.first == 0 {
+            privateKey = scalar.dropFirst()
+        } else if scalar.count <= coordinateSize {
+            privateKey = Data(repeating: 0, count: coordinateSize - scalar.count) + scalar
+        } else {
+            throw ImportError.parseFailed("unexpected private scalar length (\(scalar.count)B)")
+        }
+        let matches: Bool
+        switch algorithm {
+        case .p256:
+            matches = (try? P256.Signing.PrivateKey(rawRepresentation: privateKey))?
+                .publicKey.rawRepresentation == publicKey
+        case .p384:
+            matches = (try? P384.Signing.PrivateKey(rawRepresentation: privateKey))?
+                .publicKey.rawRepresentation == publicKey
+        case .ed25519:
+            matches = false
+        }
+        guard matches else {
             throw ImportError.parseFailed("private key does not match its public key")
         }
+        return ImportedKey(algorithm: algorithm, privateKeyRaw: privateKey,
+                           publicKeyRaw: publicKey)
     }
 }
 
