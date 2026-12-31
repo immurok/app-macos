@@ -210,10 +210,7 @@ class KeystoreViewModel: ObservableObject {
         }
     }
 
-    /// Import an SSH ECDSA P-256 private key from a parsed SSHKeyImporter result.
-    /// Builds the 112B SSH entry layout (name[16] + pubkey_LE[64] + privkey[32]),
-    /// writes via writeKeyEntry idx=0xFF, then aligns SSHKeyCache + KeyNameCache
-    /// digests with the firmware's new checksum. No full re-sync required.
+    /// Import a parsed SSH private key and align both local caches after writing.
     func importSSHKey(name: String, imported: SSHKeyImporter.ImportedKey,
                       completion: @escaping (Bool) -> Void) {
         guard beginMaintenance() else {
@@ -224,22 +221,25 @@ class KeystoreViewModel: ObservableObject {
         gateController.title = "keys.add".localized
         clearError()
 
-        // uECC on the device is built with NATIVE_LITTLE_ENDIAN=1 — it expects
-        // both the public key (x || y) and private scalar in little-endian
-        // byte order. CryptoKit returns big-endian, so reverse both before
-        // sending. (Earlier version of this method only reversed pubkey,
-        // which produced a key pair the device couldn't sign with — pubkey
-        // looked right to ssh-keygen but the privkey scalar was 32-bytes
-        // backwards in flash, yielding signatures that didn't validate.)
-        let pubkeyLE = bleManager.convertEndianness64(imported.publicKeyRaw)
-        let privkeyLE = Data(imported.privateKeyRaw.reversed())
+        let publicKeyStored: Data
+        let privateKeyStored: Data
+        switch imported.algorithm {
+        case .p256:
+            publicKeyStored = bleManager.convertEndianness64(imported.publicKeyRaw)
+            privateKeyStored = Data(imported.privateKeyRaw.reversed())
+        case .p384:
+            publicKeyStored = imported.publicKeyRaw
+            privateKeyStored = imported.privateKeyRaw
+        case .ed25519:
+            publicKeyStored = imported.publicKeyRaw
+            privateKeyStored = imported.privateKeyRaw
+        }
 
-        // Build 112B entry: name[16] + pubkey_LE[64] + privkey_LE[32]
         var entryData = Data(count: 16)
         let nameBytes = Array(name.utf8.prefix(16))
         for (i, b) in nameBytes.enumerated() { entryData[i] = b }
-        entryData.append(pubkeyLE)
-        entryData.append(privkeyLE)
+        entryData.append(publicKeyStored)
+        entryData.append(privateKeyStored)
 
         // Diagnostic: log fingerprint of the parsed pair so user can verify
         // the entry that ends up on flash matches the source file. Also dumps
@@ -249,7 +249,16 @@ class KeystoreViewModel: ObservableObject {
               imported.publicKeyRaw.prefix(4).map { String(format: "%02x", $0) }.joined(),
               imported.privateKeyRaw.prefix(4).map { String(format: "%02x", $0) }.joined())
 
-        bleManager.writeKeyEntry(cat: .ssh, idx: 0xFF, data: entryData) { [weak self] success in
+        let write: (@escaping (Bool) -> Void) -> Void = { completion in
+            if imported.algorithm == .p256 {
+                self.bleManager.writeKeyEntry(cat: .ssh, idx: 0xFF, data: entryData,
+                                              completion: completion)
+            } else {
+                self.bleManager.writeExtendedSSHKeyEntry(idx: 0xFF,
+                    algorithm: imported.algorithm, data: entryData, completion: completion)
+            }
+        }
+        write { [weak self] success in
             guard let self = self else { return }
             if !success {
                 Task { @MainActor in
@@ -266,14 +275,16 @@ class KeystoreViewModel: ObservableObject {
             }
 
             // Compute SSH pubkey blob + fingerprint for cache (BE pubkey from CryptoKit)
-            let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: imported.publicKeyRaw)
+            let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: imported.publicKeyRaw,
+                                                         algorithm: imported.algorithm)
             let fp = SSHKeyCache.computeFingerprint(blob: blob)
 
             // Align both caches with firmware's new digest
             self.bleManager.getKeyCountAndChecksum(cat: .ssh) { count, checksum in
                 let newIdx = max(0, count - 1)
                 SSHKeyCache.shared.applyAdd(SSHKeyCacheEntry(
-                    index: newIdx, name: name, publicKeyBlob: blob, fingerprint: fp
+                    index: newIdx, name: name, publicKeyBlob: blob, fingerprint: fp,
+                    algorithm: imported.algorithm
                 ))
                 SSHKeyCache.shared.setChecksum(count: count, checksum: checksum)
                 _ = KeyNameCache.shared.applyAdd(cat: .ssh, name: name, service: "")
@@ -452,13 +463,24 @@ class KeystoreViewModel: ObservableObject {
         bleManager.deleteKeyEntry(cat: cat, idx: idx) { [weak self] success in
             guard let self = self else { return }
             if success {
+                if cat == .ssh {
+                    Task { @MainActor in
+                        self.refreshSSHAfterDelete {
+                            self.isDeleting = false
+                            self.endMaintenance()
+                            if self.gateController.isPresented {
+                                self.gateController.reportSuccess()
+                            }
+                        }
+                    }
+                    return
+                }
+
                 // Mirror firmware's swap-delete locally + fetch new checksum.
                 // Saves N-1 KEY_READs vs the old loadEntries(cat:) refetch.
                 KeyNameCache.shared.applySwapDelete(cat: cat, deletedIdx: Int(idx))
-                if cat == .ssh { SSHKeyCache.shared.applySwapDelete(deletedIdx: Int(idx)) }
                 self.bleManager.getKeyCountAndChecksum(cat: cat) { count, checksum in
                     KeyNameCache.shared.setChecksum(cat: cat, count: count, checksum: checksum)
-                    if cat == .ssh { SSHKeyCache.shared.setChecksum(count: count, checksum: checksum) }
                     Task { @MainActor in
                         self.isDeleting = false
                         self.endMaintenance()
@@ -507,12 +529,23 @@ class KeystoreViewModel: ObservableObject {
         let sorted = indices.sorted(by: >)
         func deleteNext(i: Int) {
             guard i < sorted.count else {
+                if cat == .ssh {
+                    self.refreshSSHAfterDelete {
+                        self.isDeleting = false
+                        self.gateController.reset()
+                        self.deleteProgress = 0
+                        self.deleteTotal = 0
+                        self.endMaintenance()
+                        completion()
+                    }
+                    return
+                }
+
                 // Batch done: apply final checksum once (firmware reports new
                 // digest after all deletes). Avoids N KEY_READ chain vs the
                 // old loadEntries(cat:) approach.
                 self.bleManager.getKeyCountAndChecksum(cat: cat) { count, checksum in
                     KeyNameCache.shared.setChecksum(cat: cat, count: count, checksum: checksum)
-                    if cat == .ssh { SSHKeyCache.shared.setChecksum(count: count, checksum: checksum) }
                     Task { @MainActor in
                         self.isDeleting = false
                         self.gateController.reset()
@@ -540,15 +573,35 @@ class KeystoreViewModel: ObservableObject {
                     }
                 }
                 if success {
-                    KeyNameCache.shared.applySwapDelete(cat: cat, deletedIdx: Int(sorted[i]))
-                    if cat == .ssh {
-                        SSHKeyCache.shared.applySwapDelete(deletedIdx: Int(sorted[i]))
+                    if cat != .ssh {
+                        KeyNameCache.shared.applySwapDelete(cat: cat, deletedIdx: Int(sorted[i]))
                     }
                 }
                 deleteNext(i: i + 1)
             }
         }
         deleteNext(i: 0)
+    }
+
+    private func refreshSSHAfterDelete(completion: @escaping () -> Void) {
+        SSHKeyCache.shared.invalidate()
+        SSHKeyCache.shared.sync(force: true) { [weak self] in
+            guard let self = self else { return }
+            let sshEntries = SSHKeyCache.shared.entries
+            KeyNameCache.shared.replaceCategory(
+                .ssh,
+                with: sshEntries.map {
+                    KeyNameCache.Entry(index: $0.index, name: $0.name, service: "", category: .ssh)
+                },
+                checksum: SSHKeyCache.shared.checksum
+            )
+            Task { @MainActor in
+                self.entries = sshEntries
+                    .map { Entry(index: $0.index, name: $0.name, service: "") }
+                    .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+                completion()
+            }
+        }
     }
 
     func refresh() {

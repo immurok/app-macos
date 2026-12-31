@@ -76,6 +76,11 @@ enum ImmurokCommand: UInt8 {
     case keyGenerate = 0x67
     case keyResult = 0x68
     case keyOTPGet = 0x69
+    case keyInfo = 0x6A
+    case keyWriteExt = 0x6B
+    case keyGenerateExt = 0x6C
+    case keySignExt = 0x6D
+    case keySignData = 0x6E
 }
 
 /// 诊断模式下设备上报的一次触摸结局：[0x24][code][ack][slot][score:2 LE][ms:2 LE]
@@ -122,7 +127,7 @@ enum KeystoreCategory: UInt8 {
 
     var maxEntries: Int {
         switch self {
-        case .ssh: return 32
+        case .ssh: return 44
         case .otp: return 128
         case .api: return 50
         }
@@ -320,6 +325,7 @@ class BLEManager: NSObject {
     private var commandGeneration: UInt = 0  // Increments per sendCommand, used to scope timeouts
     private var pendingGateCompletion: ((Bool) -> Void)?  // Waiting for FP gate result
     private var pendingGateDataCompletion: ((Data?) -> Void)?  // Waiting for FP gate result with data (OTP)
+    private var pendingEdSignReady = false
     private var gateGeneration: UInt = 0  // Increments per startGateTimeout, scopes gate timeouts
 
     // Pair-button state machine. Set after PAIR_INIT returns WAIT_BUTTON
@@ -1485,6 +1491,32 @@ class BLEManager: NSObject {
         writeChunk(offset: 0)
     }
 
+    /// Write an extended SSH key using KEY_WRITE_EXT, then commit the staged entry.
+    func writeExtendedSSHKeyEntry(idx: UInt8, algorithm: SSHKeyAlgorithm, data: Data,
+                                  completion: @escaping (Bool) -> Void) {
+        guard deviceState.isConnected else { completion(false); return }
+        let chunkSize = 59
+        func writeChunk(offset: Int) {
+            let length = min(chunkSize, data.count - offset)
+            var payload: [UInt8] = [idx, algorithm.rawValue, UInt8(offset & 0xff)]
+            payload.append(contentsOf: data[offset..<(offset + length)])
+            sendCommand(.keyWriteExt, payload: payload) { [weak self] response in
+                guard let self, let response, response.first == ImmurokStatus.ok.rawValue else {
+                    completion(false)
+                    return
+                }
+                let nextOffset = offset + length
+                if nextOffset < data.count {
+                    writeChunk(offset: nextOffset)
+                } else {
+                    self.commitKeyEntry(cat: .ssh, idx: idx, completion: completion)
+                }
+            }
+        }
+        guard !data.isEmpty else { completion(false); return }
+        writeChunk(offset: 0)
+    }
+
     /// Commit staged key entry (with FP gate handling)
     private func commitKeyEntry(cat: KeystoreCategory, idx: UInt8, completion: @escaping (Bool) -> Void) {
         sendCommand(.keyCommit, payload: [cat.rawValue, idx]) { [weak self] response in
@@ -1550,6 +1582,19 @@ class BLEManager: NSObject {
              + reverseCoordinate(data[(data.startIndex + 32)..<(data.startIndex + 64)])
     }
 
+    /// Query the algorithm assigned to an SSH key slot.
+    func sshGetKeyAlgorithm(idx: UInt8, completion: @escaping (SSHKeyAlgorithm?) -> Void) {
+        guard deviceState.isConnected else { completion(nil); return }
+        sendCommand(.keyInfo, payload: [idx]) { response in
+            guard let response, response.count >= 2,
+                  response[0] == ImmurokStatus.ok.rawValue else {
+                completion(nil)
+                return
+            }
+            completion(SSHKeyAlgorithm(rawValue: response[1]))
+        }
+    }
+
     /// Read result buffer from device (chunked, KEY_RESULT command)
     func readResultBuffer(completion: @escaping (Data?) -> Void) {
         guard deviceState.isConnected else {
@@ -1595,8 +1640,118 @@ class BLEManager: NSObject {
         readChunk(offset: 0)
     }
 
-    /// ECDSA P-256 sign a 32-byte hash using SSH key at idx (FP gated)
-    /// Returns 64-byte signature (r||s, big-endian) on success
+    /// P-384 ECDSA sign a SHA-384 digest; returns r||s in big-endian form.
+    func sshSignP384(idx: UInt8, digest: Data, completion: @escaping (Data?) -> Void) {
+        guard deviceState.isConnected, digest.count == 48 else {
+            completion(nil)
+            return
+        }
+        var payload: [UInt8] = [idx, SSHKeyAlgorithm.p384.rawValue, 0]
+        payload.append(contentsOf: digest)
+        sendCommand(.keySignExt, payload: payload, timeout: 15.0) { [weak self] response in
+            guard let self, let response, let status = response.first else {
+                completion(nil)
+                return
+            }
+            let finish: (Bool) -> Void = { success in
+                guard success else { completion(nil); return }
+                self.readResultBuffer { data in
+                    guard let data, data.count == 96 else { completion(nil); return }
+                    completion(data)
+                }
+            }
+            if status == ImmurokStatus.ok.rawValue {
+                finish(true)
+            } else if status == ImmurokStatus.waitFingerprint.rawValue || status == 0x10 {
+                self.pendingGateCompletion = finish
+                self.startGateTimeout()
+                if status == ImmurokStatus.waitFingerprint.rawValue {
+                    self.onFingerprintGateRequired?()
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil)
+                    }
+                } else {
+                    self.onFingerprintGateApproved?()
+                }
+            } else {
+                completion(nil)
+            }
+        }
+    }
+
+    /// Ed25519 signs the original message through the device's two-pass stream protocol.
+    func sshSignEd25519(idx: UInt8, message: Data, completion: @escaping (Data?) -> Void) {
+        guard deviceState.isConnected else { completion(nil); return }
+        let payload: [UInt8] = [idx, SSHKeyAlgorithm.ed25519.rawValue, 1]
+        sendCommand(.keySignExt, payload: payload, timeout: 15.0) { [weak self] response in
+            guard let self, let response, let status = response.first else {
+                completion(nil)
+                return
+            }
+            let beginStreaming = {
+                self.streamEd25519Message(message) { success in
+                    guard success else { completion(nil); return }
+                    self.readResultBuffer { signature in
+                        completion(signature?.count == 64 ? signature : nil)
+                    }
+                }
+            }
+            if status == 0x12 {
+                beginStreaming()
+            } else if status == ImmurokStatus.waitFingerprint.rawValue || status == 0x10 {
+                self.pendingEdSignReady = true
+                self.pendingGateCompletion = { success in
+                    if success { beginStreaming() } else { completion(nil) }
+                }
+                self.startGateTimeout()
+                if status == ImmurokStatus.waitFingerprint.rawValue {
+                    self.onFingerprintGateRequired?()
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil)
+                    }
+                } else {
+                    self.onFingerprintGateApproved?()
+                }
+            } else {
+                completion(nil)
+            }
+        }
+    }
+
+    private func streamEd25519Message(_ message: Data, completion: @escaping (Bool) -> Void) {
+        func sendPhase(_ phase: UInt8, offset: Int, bytes: Data, then next: @escaping () -> Void) {
+            var payload: [UInt8] = [phase]
+            let littleOffset = UInt32(offset).littleEndian
+            withUnsafeBytes(of: littleOffset) { payload.append(contentsOf: $0) }
+            payload.append(contentsOf: bytes)
+            sendCommand(.keySignData, payload: payload, timeout: 15.0) { response in
+                guard let response, response.first == ImmurokStatus.ok.rawValue else {
+                    completion(false)
+                    return
+                }
+                next()
+            }
+        }
+        func sendChunks(phase: UInt8, offset: Int, then: @escaping () -> Void) {
+            guard offset < message.count else { then(); return }
+            let end = min(offset + 50, message.count)
+            sendPhase(phase, offset: offset, bytes: message.subdata(in: offset..<end)) {
+                sendChunks(phase: phase, offset: end, then: then)
+            }
+        }
+        sendChunks(phase: 1, offset: 0) {
+            sendPhase(2, offset: message.count, bytes: Data()) {
+                sendChunks(phase: 3, offset: 0) {
+                    sendPhase(4, offset: message.count, bytes: Data()) {
+                        completion(true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// ECDSA P-256 sign a 32-byte hash using SSH key at idx (FP gated).
+    /// Returns 64-byte signature (r||s, big-endian) on success.
     func sshSign(idx: UInt8, hash: Data, completion: @escaping (Data?) -> Void) {
         guard deviceState.isConnected, hash.count == 32 else {
             completion(nil)
@@ -1684,6 +1839,11 @@ class BLEManager: NSObject {
     /// Generate a new P-256 keypair on device (FP gated)
     /// Returns (index, publicKey_64B_BE) on success
     func sshGenerateKey(name: String, completion: @escaping ((idx: Int, publicKey: Data)?) -> Void) {
+        sshGenerateKey(name: name, algorithm: .p256, completion: completion)
+    }
+
+    func sshGenerateKey(name: String, algorithm: SSHKeyAlgorithm,
+                        completion: @escaping ((idx: Int, publicKey: Data)?) -> Void) {
         guard deviceState.isConnected else {
             completion(nil)
             return
@@ -1694,10 +1854,12 @@ class BLEManager: NSObject {
         let nameData = Array(name.utf8.prefix(16))
         for (i, b) in nameData.enumerated() { nameBytes[i] = b }
 
-        var payload: [UInt8] = [0x00]  // cat=SSH
+        var payload: [UInt8] = [algorithm.rawValue]
         payload.append(contentsOf: nameBytes)
 
-        sendCommand(.keyGenerate, payload: payload, timeout: 15.0) { [weak self] response in
+        let command: ImmurokCommand = algorithm == .p256 ? .keyGenerate : .keyGenerateExt
+        sendCommand(command, payload: algorithm == .p256 ? [0x00] + nameBytes : payload,
+                    timeout: 15.0) { [weak self] response in
             guard let self = self, let response = response, response.count >= 1 else {
                 completion(nil)
                 return
@@ -1714,17 +1876,23 @@ class BLEManager: NSObject {
                 }
 
                 self.readResultBuffer { data in
-                    guard let data = data, data.count == 64 else {
+                    guard let data = data, data.count == algorithm.publicKeySize else {
                         completion(nil)
                         return
                     }
-                    completion((idx: newIdx, publicKey: self.convertEndianness64(data)))
+                    let publicKey: Data
+                    switch algorithm {
+                    case .p256: publicKey = self.convertEndianness64(data)
+                    case .p384: publicKey = data
+                    case .ed25519: publicKey = data
+                    }
+                    completion((idx: newIdx, publicKey: publicKey))
                 }
             }
 
             if status == ImmurokStatus.ok.rawValue {
                 handleSuccess(response)
-            } else if status == ImmurokStatus.waitFingerprint.rawValue {
+            } else if status == ImmurokStatus.waitFingerprint.rawValue || status == 0x10 {
                 self.pendingGateCompletion = { success in
                     // Note: the gate completion for KEY_GENERATE gets a response with new_idx
                     // but we might not have it. Try reading from result buffer anyway.
@@ -1738,17 +1906,27 @@ class BLEManager: NSObject {
                     self.getKeyCount(cat: .ssh) { count in
                         let newIdx = max(0, count - 1)
                         self.readResultBuffer { data in
-                            guard let data = data, data.count == 64 else {
+                            guard let data = data, data.count == algorithm.publicKeySize else {
                                 completion(nil)
                                 return
                             }
-                            completion((idx: newIdx, publicKey: self.convertEndianness64(data)))
+                            let publicKey: Data
+                            switch algorithm {
+                            case .p256: publicKey = self.convertEndianness64(data)
+                            case .p384: publicKey = data
+                            case .ed25519: publicKey = data
+                            }
+                            completion((idx: newIdx, publicKey: publicKey))
                         }
                     }
                 }
                 self.startGateTimeout()
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil)
+                if status == ImmurokStatus.waitFingerprint.rawValue {
+                    DispatchQueue.main.async {
+                        NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil)
+                    }
+                } else {
+                    self.onFingerprintGateApproved?()
                 }
             } else {
                 completion(nil)
@@ -2590,6 +2768,12 @@ extension BLEManager: CBPeripheralDelegate {
             // Enrollment status (0x11, 4 bytes) should fall through to enrollment handler
             if data[0] == 0x11 && data.count == 4 {
                 // Fall through to enrollment status handler below
+            } else if pendingEdSignReady && data[0] == 0x12 {
+                NSLog("BLEManager: Ed25519 signing stream is ready")
+                pendingEdSignReady = false
+                pendingGateCompletion = nil
+                releaseGateHold { gateCompletion(true) }
+                return
             } else if data[0] == 0x10 {
                 // FP approved, operation in progress — reset gate timeout for ECDSA
                 NSLog("BLEManager: FP gate: fingerprint approved, resetting timeout for operation")

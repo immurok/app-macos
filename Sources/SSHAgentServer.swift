@@ -276,7 +276,9 @@ class SSHAgentServer {
             return
         }
 
-        let keyName = SSHKeyCache.shared.entries.first(where: { $0.index == idx })?.name ?? "key"
+        let entry = SSHKeyCache.shared.entries.first(where: { $0.index == idx })
+        let algorithm = entry?.algorithm ?? .p256
+        let keyName = entry?.name ?? "key"
         NSLog("SSHAgentServer: Sign request for key idx=%d (%@), data=%d bytes", idx, keyName, signData.count)
 
         // KEY_SIGN is FP-gated and index-addressed — refuse while keystore
@@ -306,9 +308,6 @@ class SSHAgentServer {
             Thread.sleep(forTimeInterval: 0.3)
             NSLog("SSHAgentServer: Device reconnected, proceeding with sign")
         }
-
-        // Hash the data (SHA-256)
-        let hash = Data(SHA256.hash(data: signData))
 
         // Spinner shows nothing until BLE response arrives (~100ms).
         // Device returns 0x10 (cooldown) or 0x11 (need FP) deterministically.
@@ -356,9 +355,24 @@ class SSHAgentServer {
         let semaphore = DispatchSemaphore(value: 0)
         var signature: Data?
 
-        BLEManager.shared.sshSign(idx: UInt8(idx), hash: hash) { sig in
-            signature = sig
-            semaphore.signal()
+        switch algorithm {
+        case .p256:
+            let hash = Data(SHA256.hash(data: signData))
+            BLEManager.shared.sshSign(idx: UInt8(idx), hash: hash) { sig in
+                signature = sig
+                semaphore.signal()
+            }
+        case .p384:
+            let digest = Data(SHA384.hash(data: signData))
+            BLEManager.shared.sshSignP384(idx: UInt8(idx), digest: digest) { sig in
+                signature = sig
+                semaphore.signal()
+            }
+        case .ed25519:
+            BLEManager.shared.sshSignEd25519(idx: UInt8(idx), message: signData) { sig in
+                signature = sig
+                semaphore.signal()
+            }
         }
 
         // Wait up to 50 seconds (30s FP gate + 15s ECDSA/param-update + 5s margin)
@@ -368,7 +382,8 @@ class SSHAgentServer {
         BLEManager.shared.onFingerprintGateApproved = previousGateApproved
         BLEManager.shared.onFingerprintGateRequired = previousGateRequired
 
-        guard result == .success, let sig = signature, sig.count == 64 else {
+        let expectedSignatureSize = algorithm == .p384 ? 96 : 64
+        guard result == .success, let sig = signature, sig.count == expectedSignatureSize else {
             spinner?.dismiss()
             overlay?.finish(result == .timedOut ? .timedOut : .denied)
             NSLog("SSHAgentServer: Sign failed (timeout or error)")
@@ -380,18 +395,20 @@ class SSHAgentServer {
         overlay?.finish(.approved)
 
         // Build SSH signature response
-        let r = sig.subdata(in: 0..<32)
-        let s = sig.subdata(in: 32..<64)
-
-        // Build ecdsa signature blob: [string "ecdsa-sha2-nistp256"][string ecdsa_sig]
-        // where ecdsa_sig = [mpint r][mpint s]
-        var ecdsaSig = Data()
-        ecdsaSig.appendSSHMpint(r)
-        ecdsaSig.appendSSHMpint(s)
-
         var sigBlob = Data()
-        sigBlob.appendSSHString("ecdsa-sha2-nistp256")
-        sigBlob.appendSSHString(ecdsaSig)
+        sigBlob.appendSSHString(algorithm.sshKeyType)
+        switch algorithm {
+        case .p256, .p384:
+            let coordinateSize = algorithm == .p256 ? 32 : 48
+            let r = sig.subdata(in: 0..<coordinateSize)
+            let s = sig.subdata(in: coordinateSize..<(coordinateSize * 2))
+            var ecdsaSig = Data()
+            ecdsaSig.appendSSHMpint(r)
+            ecdsaSig.appendSSHMpint(s)
+            sigBlob.appendSSHString(ecdsaSig)
+        case .ed25519:
+            sigBlob.appendSSHString(sig)
+        }
 
         var body = Data()
         body.append(SSH_AGENT_SIGN_RESPONSE)
