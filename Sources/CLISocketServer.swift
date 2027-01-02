@@ -1,3 +1,4 @@
+import ApprovalKit
 /*
  * CLISocketServer.swift - Unix socket server for imk CLI communication
  *
@@ -27,17 +28,18 @@ import AuthInjectionKit
 
 class CLISocketServer {
     private let socketPath: String
+    private let clientSlots = DispatchSemaphore(value: 32)
     private var serverSocket: Int32 = -1
     private var isRunning = false
     private let bleManager: BLEManager
 
     init(bleManager: BLEManager) {
         self.bleManager = bleManager
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        socketPath = "\(home)/.immurok/cli.sock"
+        socketPath = LocalSocket.path("cli.sock")
     }
 
     func start() throws {
+        var addr = try LocalSocket.address(socketPath)
         // Ensure ~/.immurok/ exists
         let dir = (socketPath as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -52,14 +54,6 @@ class CLISocketServer {
         }
 
         // Bind
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        socketPath.withCString { ptr in
-            withUnsafeMutablePointer(to: &addr.sun_path) { pathPtr in
-                _ = strcpy(pathPtr.withMemoryRebound(to: CChar.self, capacity: 104) { $0 }, ptr)
-            }
-        }
-
         let bindResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
                 bind(serverSocket, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -115,8 +109,11 @@ class CLISocketServer {
                 continue
             }
 
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(clientSocket)
+            guard clientSlots.wait(timeout: .now()) == .success else { close(clientSocket); continue }
+            AuthCallerClassifier.rememberPeer(of: clientSocket)
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                defer { clientSlots.signal() }
+                handleClient(clientSocket)
             }
         }
     }
@@ -124,7 +121,10 @@ class CLISocketServer {
     // MARK: - Client Handler
 
     private func handleClient(_ clientSocket: Int32) {
-        defer { close(clientSocket) }
+        defer {
+            AuthCallerClassifier.forgetPeer(of: clientSocket)
+            close(clientSocket)
+        }
 
         // Verify peer identity: only allow current user
         var euid: uid_t = 0
@@ -150,8 +150,29 @@ class CLISocketServer {
         let n = recv(clientSocket, &buffer, buffer.count - 1, 0)
         guard n > 0 else { return }
 
-        let request = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
-        NSLog("CLISocketServer: Received: %@", request)
+        var request = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+        if buffer[0] == 71 { // G
+            guard !isRoot, let bytes = try? LocalSocket.prefix(clientSocket,
+                initial: buffer.prefix(n).map { UInt8(bitPattern: $0) }, choices: ["GET:", "GET2:"]) else { return }
+            if bytes.starts(with: "GET:".utf8) {
+                guard let data = try? ApprovalWire.receive(clientSocket, initial: bytes, terminator: 10),
+                      let line = String(data: data, encoding: .utf8), !line.utf8.contains(0) else { return }
+                request = line.trimmingCharacters(in: .newlines)
+            } else {
+                guard let data = try? ApprovalWire.receive(clientSocket, initial: bytes),
+                      let message = String(data: data, encoding: .utf8) else { return }
+                let fields = message.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
+                guard fields.count == 4, UUID(uuidString: String(fields[1])) != nil,
+                      let cat = parseCategory(String(fields[2])),
+                      AgentApprovalBody.validReference("imk://\(fields[2])/\(fields[3])") else { return }
+                let result = cliEnabled ? get(clientSocket, cat: cat, name: String(fields[3])) : "ERROR:CLI_DISABLED"
+                _ = fcntl(clientSocket, F_SETNOSIGPIPE, 1)
+                try? ApprovalWire.sendBytes(Array("\(fields[1]):\(result)".utf8) + [0], to: clientSocket)
+                var last: UInt8 = 0
+                _ = recv(clientSocket, &last, 1, 0)
+                return
+            }
+        }
 
         // 真机自动化测试控制面，只在 -DTEST_HOOKS 构建里存在；root 不放行。
         if request.hasPrefix("TEST:") {
@@ -212,7 +233,7 @@ class CLISocketServer {
                 return
             }
             let name = String(parts[2])
-            handleGet(clientSocket, cat: cat, name: name)
+            sendLine(clientSocket, get(clientSocket, cat: cat, name: name))
 
         default:
             sendLine(clientSocket, "ERROR:UNKNOWN_COMMAND")
@@ -284,254 +305,83 @@ class CLISocketServer {
 
     // MARK: - GET
 
-    private func handleGet(_ clientSocket: Int32, cat: KeystoreCategory, name: String) {
-        guard bleManager.deviceState.isConnected else {
-            sendLine(clientSocket, "ERROR:NOT_CONNECTED")
-            return
-        }
-
-        // SSH public keys don't need fingerprint verification
+    private func get(_ fd: Int32, cat: KeystoreCategory, name: String) -> String {
+        guard bleManager.deviceState.isConnected, bleManager.readiness.wait() != nil else { return "ERROR:NOT_CONNECTED" }
         if cat == .ssh {
-            handleGetSSH(clientSocket, name: name)
-            return
+            guard let entry = SSHKeyCache.shared.entries.first(where: { $0.name == name }) else { return "ERROR:NOT_FOUND" }
+            return "OK:" + SSHKeyCache.formatOpenSSHPublicKey(blob: entry.publicKeyBlob, comment: entry.name)
         }
-
-        // OTP/API are FP-gated device flows — take the exclusive activity
-        // slot so a GET can't interleave with keystore maintenance (batch
-        // delete reindexes entries mid-flight → stale index reads) or with
-        // another in-flight auth.
-        guard let activityToken = DeviceActivityCoordinator.shared.tryBegin(.auth) else {
-            let blocker = DeviceActivityCoordinator.shared.currentActivity?.rawValue ?? "unknown"
-            NSLog("CLISocketServer: GET rejected — %@ in flight", blocker)
-            sendLine(clientSocket, "ERROR:BUSY:\(blocker)")
-            return
-        }
-        defer { DeviceActivityCoordinator.shared.end(activityToken) }
-
-        // OTP uses device-side computation (includes FP gate)
-        if cat == .otp {
-            handleGetOTP(clientSocket, name: name)
-            return
-        }
-
-        // API secrets: ask the device whether a touch is needed right now.
-        // Inside the 10 s AUTH cooldown (an `imk run --agent` approval, a
-        // sudo touch) the read goes straight through — the firmware's
-        // asymmetric grant, same as KEY_SIGN and OTP. Only when the device
-        // says WAIT_FP do we open the gate, and only then does an agent get
-        // the overlay. Previously this path fired an unconditional
-        // AUTH_REQUEST: a guaranteed second touch, with no HUD.
-        guard let idx = findKeyIndex(cat: .api, name: name) else {
-            sendLine(clientSocket, notFoundResponse(name: name))
-            return
-        }
-        let probeSem = DispatchSemaphore(value: 0)
-        var needsTouch: Bool?
-        bleManager.apiSecretNeedsFingerprint(idx: UInt8(idx)) { result in
-            needsTouch = result
-            probeSem.signal()
-        }
-        guard probeSem.wait(timeout: .now() + 10) == .success, let gated = needsTouch else {
-            sendLine(clientSocket, "ERROR:READ_FAILED")
-            return
-        }
-        if !gated {
-            Task { @MainActor in LogManager.shared.log("imk get api: within AUTH/KEYSTORE cooldown, no touch") }
-            handleGetAPI(clientSocket, name: name)
-            return
-        }
-
-        let spinner = TerminalSpinner(clientSocket: clientSocket)
-        spinner?.start()
-
-        let overlay = AgentGateOverlaySession(
-            socketFD: clientSocket,
-            service: "imk-cli",
-            fallbackCommand: "imk get imk://api/\(name)",
-            kind: .secretAccess,
-            onReject: { [weak self] in
-                NSLog("CLISocketServer: GET api rejected from overlay — cancelling gate")
-                self?.bleManager.cancelUnlock()
-            }
-        )
-        overlay?.gateRequired()
-
-        let previousAttemptFailed = bleManager.onFingerprintAttemptFailed
+        guard let activity = DeviceActivityCoordinator.shared.tryBegin(.auth) else { return "ERROR:BUSY" }
+        defer { DeviceActivityCoordinator.shared.end(activity) }
+        let generation = ApprovalCooldown.shared.generation
+        guard let peer = ProcessIdentity(peerOf: fd),
+              let idx = findKeyIndex(cat: cat, name: name) else { return "ERROR:NOT_FOUND" }
+        let ref = "imk://\(cat == .api ? "api" : "otp")/\(name)"
+        // Check scope before a KEY_READ probe, which itself refreshes cooldown.
+        let scope = ApprovalCooldown.shared.consume(socket: fd, reference: ref)
+        let touch = OwnTouch(owner: activity, needed: scope?.reusable != true, task: scope?.id ?? ApprovalCooldown.shared.task(for: peer))
+        let remaining = scope?.reviewed.sorted { $0.key < $1.key }.map { "\($0.key) → \($0.value)" } ?? []
+        let display = (["imk get \(ref)"] + remaining).joined(separator: "\n")
+        let spinner = TerminalSpinner(clientSocket: fd)
+        let overlay = AgentGateOverlaySession(socketFD: fd, service: "imk-cli",
+            requested: display, kind: .secretAccess, onReject: { touch.cancelGate() })
+        let previous = bleManager.onFingerprintAttemptFailed
+        let previousGate = bleManager.onFingerprintGateRequired
         bleManager.onFingerprintAttemptFailed = { remaining in
             spinner?.showTryAgain(remaining: remaining)
             overlay?.attemptFailed(remaining: remaining)
         }
-
-        // Ctrl+C kills `imk` instantly; nothing else would tell us. Without
-        // this the device kept waiting for a touch and the spinner kept
-        // repainting over the shell prompt for the remaining ~30 s.
-        let disconnectWatcher = ClientDisconnectWatcher.start(socket: clientSocket) { [weak self] in
-            NSLog("CLISocketServer: GET client gone (Ctrl+C) — cancelling fingerprint gate")
-            spinner?.abandon()
-            overlay?.finish(.denied)
-            self?.bleManager.cancelUnlock()
+        let show = { spinner?.start(); overlay?.gateRequired() }
+        bleManager.onFingerprintGateRequired = { show() }
+        let watcher = ClientDisconnectWatcher.start(socket: fd) { touch.cancelGate() }
+        var ok = false
+        defer {
+            watcher.stop()
+            bleManager.onFingerprintAttemptFailed = previous
+            bleManager.onFingerprintGateRequired = previousGate
+            if touch.isNeeded || touch.result != .unavailable { spinner?.stop(ok ? .approved : .tryAgain) }
+            overlay?.finish(ok ? .approved : (touch.result == .timedOut ? .timedOut : .denied))
         }
-        defer { disconnectWatcher.stop() }
-
-        let sem = DispatchSemaphore(value: 0)
-        var approved = false
-
-        bleManager.requestUnlock(timeout: 30.0) { success in
-            approved = success
-            sem.signal()
+        func valid() -> Bool {
+            if let scope, !ApprovalCooldown.shared.ownsRead(scope, peer: peer) { return false }
+            return generation == touch.generation && touch.active && peer.matches(ProcessIdentity(peerOf: fd)) && ApprovalWire.idle(fd)
+                && bleManager.isDeviceVerified
         }
-
-        let waitResult = sem.wait(timeout: .now() + 35)
-        bleManager.onFingerprintAttemptFailed = previousAttemptFailed
-        // Stop watching before the secret read below: cancelUnlock() releases
-        // the BLE queue hold, which would corrupt an in-flight KEY_READ.
-        disconnectWatcher.stop()
-
-        guard waitResult == .success, approved else {
-            spinner?.stop(waitResult == .timedOut ? .timeout : .tryAgain)
-            overlay?.finish(waitResult == .timedOut ? .timedOut : .denied)
-            sendLine(clientSocket, "ERROR:FINGERPRINT_DENIED")
-            return
-        }
-
-        spinner?.stop(.approved)
-        overlay?.finish(.approved)
-
-        handleGetAPI(clientSocket, name: name)
-    }
-
-    // MARK: - GET:ssh — return OpenSSH public key
-
-    private func handleGetSSH(_ clientSocket: Int32, name: String) {
-        // Look up in SSHKeyCache
-        guard let entry = SSHKeyCache.shared.entries.first(where: { $0.name == name }) else {
-            sendLine(clientSocket, notFoundResponse(name: name))
-            return
-        }
-        let pubKey = SSHKeyCache.formatOpenSSHPublicKey(blob: entry.publicKeyBlob, comment: entry.name)
-        sendLine(clientSocket, "OK:\(pubKey)")
-    }
-
-    // MARK: - GET:api — read raw secret
-
-    private func handleGetAPI(_ clientSocket: Int32, name: String) {
-        // Find index by name
-        guard let idx = findKeyIndex(cat: .api, name: name) else {
-            sendLine(clientSocket, notFoundResponse(name: name))
-            return
-        }
-
-        // Read full 256B entry
-        let sem = DispatchSemaphore(value: 0)
-        var entryData: Data?
-
-        bleManager.readKeyEntry(cat: .api, idx: UInt8(idx)) { data in
-            entryData = data
-            sem.signal()
-        }
-
-        guard sem.wait(timeout: .now() + 10) == .success, let data = entryData else {
-            sendLine(clientSocket, "ERROR:READ_FAILED")
-            return
-        }
-
-        // Entry layout (api_entry_t in firmware/APP/immurok_keystore.h):
-        // name[32] + key[128] = 160 bytes total
-        guard data.count > 32 else {
-            sendLine(clientSocket, "ERROR:INVALID_DATA")
-            return
-        }
-        let secretData = data[32...]
-        let trimmed = secretData.prefix(while: { $0 != 0 })
-        guard let secret = String(data: trimmed, encoding: .utf8), !secret.isEmpty else {
-            sendLine(clientSocket, "ERROR:EMPTY_SECRET")
-            return
-        }
-        sendLine(clientSocket, "OK:\(secret)")
-    }
-
-    // MARK: - GET:otp — device-side TOTP computation
-
-    private func handleGetOTP(_ clientSocket: Int32, name: String) {
-        guard let idx = findKeyIndex(cat: .otp, name: name) else {
-            sendLine(clientSocket, notFoundResponse(name: name))
-            return
-        }
-
-        let spinner = TerminalSpinner(clientSocket: clientSocket)
-        spinner?.start()
-
-        // Agent-originated OTP read: HUD once the device asks for a touch
-        // (OTP rides the AUTH cooldown, so a read right after an approval
-        // never prompts).
-        let overlay = AgentGateOverlaySession(
-            socketFD: clientSocket,
-            service: "imk-cli",
-            fallbackCommand: "imk get imk://otp/\(name)",
-            kind: .secretAccess,
-            onReject: { [weak self] in
-                NSLog("CLISocketServer: GET otp rejected from overlay — cancelling gate")
-                self?.bleManager.cancelGateAndRelease()
+        guard valid(), touch.obtain(onWaiting: { show() }), valid() else { return "ERROR:FINGERPRINT_DENIED" }
+        var value: String?
+        var dispatchedAt = ProcessInfo.processInfo.systemUptime
+        for attempt in 0...1 {
+            let done = DispatchSemaphore(value: 0)
+            var expired = false
+            dispatchedAt = ProcessInfo.processInfo.systemUptime
+            if cat == .otp {
+                bleManager.requestOTP(owner: activity, idx: UInt8(idx)) { value = $0; done.signal() }
+            } else {
+                bleManager.readKeyEntry(cat: .api, idx: UInt8(idx), onExpired: { expired = true }) { data in
+                    if let data, data.count > 32,
+                       String(data: data.prefix(32).prefix { $0 != 0 }, encoding: .utf8)?.utf8.elementsEqual(name.utf8) == true {
+                        value = String(data: data.dropFirst(32).prefix { $0 != 0 }, encoding: .utf8)
+                    }
+                    done.signal()
+                }
             }
-        )
-
-        let previousAttemptFailed = bleManager.onFingerprintAttemptFailed
-        let previousGateRequired = bleManager.onFingerprintGateRequired
-        bleManager.onFingerprintAttemptFailed = { remaining in
-            spinner?.showTryAgain(remaining: remaining)
-            overlay?.attemptFailed(remaining: remaining)
+            guard done.wait(timeout: .now() + 35) == .success, valid() else { return "ERROR:READ_FAILED" }
+            if !expired { break }
+            guard attempt == 0, !touch.isNeeded, touch.obtain(force: true, onWaiting: { show() }), valid()
+                else { return "ERROR:FINGERPRINT_DENIED" }
         }
-        bleManager.onFingerprintGateRequired = { overlay?.gateRequired() }
-
-        // Same Ctrl+C handling as GET:api. OTP runs on the device behind the
-        // FP gate, so the cancel goes through cancelGateAndRelease() (which
-        // clears pendingGateDataCompletion) rather than cancelUnlock().
-        let disconnectWatcher = ClientDisconnectWatcher.start(socket: clientSocket) { [weak self] in
-            NSLog("CLISocketServer: OTP client gone (Ctrl+C) — cancelling fingerprint gate")
-            spinner?.abandon()
-            overlay?.finish(.denied)
-            self?.bleManager.cancelGateAndRelease()
+        guard let value, !value.isEmpty else { return "ERROR:READ_FAILED" }
+        if let scope, !ApprovalCooldown.shared.ownsRead(scope, peer: peer, dispatchedAt: dispatchedAt) {
+            return "ERROR:FINGERPRINT_DENIED"
         }
-        defer { disconnectWatcher.stop() }
-
-        let sem = DispatchSemaphore(value: 0)
-        var otpCode: String?
-
-        bleManager.requestOTP(idx: UInt8(idx)) { code in
-            otpCode = code
-            sem.signal()
-        }
-
-        let waitResult = sem.wait(timeout: .now() + 35)
-        disconnectWatcher.stop()
-        bleManager.onFingerprintAttemptFailed = previousAttemptFailed
-        bleManager.onFingerprintGateRequired = previousGateRequired
-
-        guard waitResult == .success, let code = otpCode else {
-            spinner?.stop(waitResult == .timedOut ? .timeout : .tryAgain)
-            overlay?.finish(waitResult == .timedOut ? .timedOut : .denied)
-            sendLine(clientSocket, "ERROR:FINGERPRINT_DENIED")
-            return
-        }
-
-        spinner?.stop(.approved)
-        overlay?.finish(.approved)
-        sendLine(clientSocket, "OK:\(code)")
+        ok = true
+        return "OK:" + value
     }
 
     // MARK: - Helpers
 
-    /// Find keystore index by name (synchronous, blocking).
-    /// Routes through the same cache that `imk list` uses
-    /// (KeyNameCache / SSHKeyCache) — guarantees `get` sees exactly what
-    /// `list` shows, and skips the redundant 128 KEY_READ round-trip
-    /// chain the legacy bleManager.getKeyEntryNames was doing on each
-    /// `imk get` call. The cache's syncCategory does a single 6-byte
-    /// (count, checksum) digest probe and only re-fetches when the
-    /// device-side digest changed — usually instant.
+    /// Require one exact name in the synchronized device index.
     private func findKeyIndex(cat: KeystoreCategory, name: String) -> Int? {
-        let target = name.trimmingCharacters(in: .whitespacesAndNewlines)
-
         // Sync cache to current device state.
         let sem = DispatchSemaphore(value: 0)
         if cat == .ssh {
@@ -539,64 +389,9 @@ class CLISocketServer {
         } else {
             KeyNameCache.shared.syncCategory(cat) { sem.signal() }
         }
-        _ = sem.wait(timeout: .now() + 10)
-
-        // Read entries from the cache.
-        let entries: [(index: Int, name: String)]
-        if cat == .ssh {
-            entries = SSHKeyCache.shared.entries.map { (index: $0.index, name: $0.name) }
-        } else {
-            entries = KeyNameCache.shared.entries(for: cat).map { (index: $0.index, name: $0.name) }
-        }
-        let availableNames = entries.map(\.name)
-
-        // 3-pass match: exact → trimmed → control-char-stripped + trimmed.
-        if let hit = entries.first(where: { $0.name == name }) {
-            return hit.index
-        }
-        if let hit = entries.first(where: {
-            $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == target
-        }) {
-            return hit.index
-        }
-        let cleanedTarget = Self.cleanedName(target)
-        if let hit = entries.first(where: {
-            Self.cleanedName($0.name) == cleanedTarget
-        }) {
-            return hit.index
-        }
-
-        self.lastAvailableNames = availableNames
-        let quoted = availableNames
-            .map { "\"\($0)\" (\($0.utf8.count)B)" }
-            .joined(separator: ", ")
-        NSLog("CLISocketServer: GET %@/'%@' not found. Available: [%@]",
-              String(describing: cat), name, quoted)
-        return nil
-    }
-
-    /// Last lookup's available names — surfaced in NOT_FOUND error responses
-    /// so the user sees the real stored content in their terminal.
-    private var lastAvailableNames: [String] = []
-
-    private static func cleanedName(_ s: String) -> String {
-        s.unicodeScalars
-            .filter { !$0.properties.isDefaultIgnorableCodePoint && $0.value >= 0x20 }
-            .map(String.init)
-            .joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// Build a NOT_FOUND error response that includes the available names so
-    /// the user can immediately spot encoding mismatches without checking
-    /// Console.app. Format keeps the response on a single line.
-    private func notFoundResponse(name: String) -> String {
-        let dump = lastAvailableNames
-            .map { "'\($0)'" }
-            .joined(separator: ", ")
-        return dump.isEmpty
-            ? "ERROR:NOT_FOUND:\(name)"
-            : "ERROR:NOT_FOUND:\(name) | available: [\(dump)]"
+        guard sem.wait(timeout: .now() + 10) == .success else { return nil }
+        let hits = KeyNameCache.shared.entries(for: cat).filter { $0.name.utf8.elementsEqual(name.utf8) }
+        return hits.count == 1 ? hits[0].index : nil
     }
 
     private func sendLine(_ socket: Int32, _ line: String) {

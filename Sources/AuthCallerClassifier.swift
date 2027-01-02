@@ -1,154 +1,131 @@
-import Darwin
+import ApprovalKit
 import Foundation
 
-/// Classifies the originator of a PAM auth request as either an AI agent or
-/// a manual user action (sudo from a terminal). Used to suppress the on-screen
-/// auth overlay for human-initiated sudo where the user already knows what
-/// they're doing — the overlay matters only when an AI agent might be doing
-/// something behind the user's attention.
-enum AuthCaller: Equatable {
-    /// Optional command string is non-nil only when an explicit `imk run
-    /// --agent` marker was found and carried it. Heuristic detection (known
-    /// agent binary in the chain) returns .agent(command: nil).
-    case agent(command: String?)
-    case manual
+/// A process and when it started, so that a reused pid is not taken for it.
+struct ProcessIdentity {
+    let pid: pid_t
+    private let started: timeval
+
+    init?(pid: pid_t) {
+        guard let info = AuthCallerClassifier.processInfo(pid) else { return nil }
+        self.pid = pid
+        started = info.kp_proc.p_un.__p_starttime
+    }
+    init?(peerOf socket: Int32) {
+        guard let pid = AuthCallerClassifier.peerPid(of: socket) else { return nil }
+        self.init(pid: pid)
+    }
+
+    func matches(_ other: ProcessIdentity?) -> Bool {
+        guard let other else { return false }
+        return pid == other.pid && started.tv_sec == other.started.tv_sec && started.tv_usec == other.started.tv_usec
+    }
+
+    var alive: Bool { matches(ProcessIdentity(pid: pid)) }
+
+    func childLeading(to peer: ProcessIdentity) -> ProcessIdentity? {
+        guard alive, peer.alive else { return nil }
+        var node = peer
+        for _ in 0..<64 {
+            guard let parent = AuthCallerClassifier.parentPid(of: node.pid), parent > 1 else { break }
+            if parent == pid { return node.alive && alive ? node : nil }
+            guard let next = ProcessIdentity(pid: parent) else { break }
+            node = next
+        }
+        return nil
+    }
+
+    var path: String? { AuthCallerClassifier.procPath(pid: pid) }
+
+    struct ExecutableIdentity: Equatable {
+        let path: String
+        let device: dev_t
+        let inode: ino_t
+        let seconds: Int
+        let nanos: Int
+    }
+
+    var executableIdentity: ExecutableIdentity? {
+        var info = stat()
+        guard alive, let path, lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              access(path, X_OK) == 0, self.path == path, alive else { return nil }
+        return ExecutableIdentity(path: path, device: info.st_dev, inode: info.st_ino,
+                                  seconds: info.st_ctimespec.tv_sec, nanos: info.st_ctimespec.tv_nsec)
+    }
+
+    static func isGitPath(_ path: String) -> Bool {
+        if ["/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+            "/Library/Developer/CommandLineTools/usr/bin/git"].contains(path) { return true }
+        return path.range(of: #"^/(opt/homebrew|usr/local)/Cellar/git/[0-9]+(\.[0-9]+)+(_[0-9]+)?/(bin|libexec/git-core)/git\z"#,
+                          options: .regularExpression) != nil
+    }
+
+    var signingRoot: ProcessIdentity {
+        var node = self
+        var root = self
+        for _ in 0..<16 {
+            guard let parent = AuthCallerClassifier.parentPid(of: node.pid),
+                  parent > 1, let next = ProcessIdentity(pid: parent), let path = next.path else { break }
+            if Self.isGitPath(path), next.executableIdentity?.path == path {
+                root = next
+            } else if !["git-lfs","git-remote-https","git-submodule","git-submodule--helper"].contains((path as NSString).lastPathComponent) {
+                break
+            }
+            node = next
+        }
+        return root
+    }
 }
 
 enum AuthCallerClassifier {
-
-    /// Walk the parent chain starting at the unix-socket peer PID. Stop at the
-    /// first known agent — or at a terminal emulator / init — and return.
-    static func classify(socketFD: Int32) -> AuthCaller {
-        guard let peerPid = peerPid(of: socketFD) else { return .manual }
-        return classify(fromPid: peerPid)
-    }
-
-    static func classify(fromPid startPid: pid_t) -> AuthCaller {
-        var pid = startPid
-        // 12 levels is enough for sudo → shell → wrapper → agent → editor stacks
-        for _ in 0..<12 {
-            // 1) Explicit marker dropped by `imk run --agent ... -- cmd`.
-            //    Highest confidence: the user / agent declared itself.
-            if let marker = readAgentMarker(pid: pid) {
-                return .agent(command: marker.command)
-            }
-            guard let path = procPath(pid: pid) else { break }
-            // 2) Heuristic: known agent binary in the chain (no command info).
-            if matchAgent(path: path) {
-                return .agent(command: nil)
-            }
-            // 3) Hit a terminal emulator before any agent → clearly manual.
-            if isTerminalEmulator(path: path) {
-                return .manual
-            }
-            guard let parent = parentPid(of: pid), parent > 1 else { break }
-            pid = parent
-        }
-        return .manual
-    }
-
-    private struct MarkerInfo {
-        let expiry: Int
-        let command: String?
-    }
-
-    /// Read `~/.immurok/markers/<pid>`. Returns nil unless the marker exists
-    /// and isn't past its expiry epoch. Format must mirror
-    /// AgentMarker.write() in CLISources/AgentMarker.swift:
-    ///   line 1: expiry epoch (seconds)
-    ///   line 2: optional command string (display only)
-    private static func readAgentMarker(pid: pid_t) -> MarkerInfo? {
-        guard let home = ProcessInfo.processInfo.environment["HOME"] else { return nil }
-        let path = "\(home)/.immurok/markers/\(pid)"
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
-            return nil
-        }
-        let lines = content.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-        guard let firstLine = lines.first,
-              let expiry = Int(firstLine.trimmingCharacters(in: .whitespaces))
-        else {
-            return nil
-        }
-        if Int(Date().timeIntervalSince1970) > expiry {
-            // Stale (imk SIGKILL'd before defer ran). Ignore and best-effort
-            // cleanup so it doesn't pollute future scans.
-            try? FileManager.default.removeItem(atPath: path)
-            return nil
-        }
-        let command: String?
-        if lines.count >= 2 {
-            let raw = String(lines[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-            command = raw.isEmpty ? nil : raw
-        } else {
-            command = nil
-        }
-        return MarkerInfo(expiry: expiry, command: command)
-    }
-
-    // MARK: - Agent / terminal pattern lists
-
-    /// Any of these substrings appearing in a process path marks the chain
-    /// as an AI agent. Display name is dropped — the binary signal (agent yes
-    /// / no) is all the overlay decision needs.
-    private static let agentPatterns: [String] = [
-        "/claude",
-        "/Claude.app",
-        "/cursor",
-        "Cursor.app",
-        "/cline",
-        "/aider",
-        "/codex",
-        "/windsurf",
-        "Windsurf.app",
-        "/continue",
-        "/roo",
-        "/zed",
-        "Zed.app",
-        "/gemini",        // Gemini CLI
-        "/opencode",
-        "/copilot",       // GitHub Copilot CLI
-        "/goose",
-        "/kiro",
-        "Kiro.app",
-        "/droid",         // Factory
-        "Trae.app",
-        "Antigravity.app",
-    ]
-
-    /// Recognized terminal emulators — hitting one of these in the parent chain
-    /// before an agent means the request was a human typing into a real shell.
-    private static let terminalPatterns: [String] = [
-        "Terminal.app",
-        "iTerm.app",
-        "iTerm2",
-        "Warp.app",
-        "WarpPreview.app",
-        "Alacritty.app",
-        "/alacritty",
-        "kitty.app",
-        "/kitty",
-        "WezTerm.app",
-        "Wezterm.app",
-        "/wezterm",
-        "Hyper.app",
-        "ghostty.app",
-        "Ghostty.app",
-        "/ghostty",
-        "tmux",
-        "screen",
-    ]
-
-    private static func matchAgent(path: String) -> Bool {
-        agentPatterns.contains { path.contains($0) }
-    }
-
-    private static func isTerminalEmulator(path: String) -> Bool {
-        terminalPatterns.contains { path.contains($0) }
+    /// Command line of the program that asks. ps can read those of root, like sudo, we cannot.
+    static func commandLine(socketFD: Int32) -> String? {
+        guard let pid = peerPid(of: socketFD) else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-ww", "-o", "command=", "-p", String(pid)]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        process.waitUntilExit()
+        return process.terminationStatus == 0 && !text.isEmpty ? text : nil
     }
 
     // MARK: - Process introspection
 
-    private static func peerPid(of socket: Int32) -> pid_t? {
+    /// nil as well when another process has used the connection since it was accepted: the
+    /// kernel names the last one, so a shared socket could pose as part of an approved command.
+    static func peerPid(of socket: Int32) -> pid_t? {
+        guard let pid = lastPeerPid(of: socket) else { return nil }
+        acceptedPeersLock.lock(); defer { acceptedPeersLock.unlock() }
+        guard let (accepted, token) = acceptedPeers[socket], accepted.pid == pid, accepted.alive,
+              (try? peerAuditToken(fd: socket)) == token else { return nil }
+        return pid
+    }
+
+    private static let acceptedPeersLock = NSLock()
+    private static var acceptedPeers: [Int32: (ProcessIdentity, Data)] = [:]
+
+    /// Call right after accept(), and `forgetPeer` before close().
+    static func rememberPeer(of socket: Int32) {
+        let pid = lastPeerPid(of: socket)
+        acceptedPeersLock.lock(); defer { acceptedPeersLock.unlock() }
+        if let pid, let identity = ProcessIdentity(pid: pid), let token = try? peerAuditToken(fd: socket) {
+            acceptedPeers[socket] = (identity, token)
+        } else {
+            acceptedPeers[socket] = nil
+        }
+    }
+
+    static func forgetPeer(of socket: Int32) {
+        acceptedPeersLock.lock(); defer { acceptedPeersLock.unlock() }
+        acceptedPeers[socket] = nil
+    }
+
+    private static func lastPeerPid(of socket: Int32) -> pid_t? {
         var pid: pid_t = 0
         var len = socklen_t(MemoryLayout<pid_t>.size)
         if getsockopt(socket, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0 {
@@ -157,14 +134,18 @@ enum AuthCallerClassifier {
         return pid
     }
 
-    private static func procPath(pid: pid_t) -> String? {
+    static func procPath(pid: pid_t) -> String? {
         var buf = [CChar](repeating: 0, count: 4096)
         let n = proc_pidpath(pid, &buf, UInt32(buf.count))
         if n <= 0 { return nil }
         return String(cString: buf)
     }
 
-    private static func parentPid(of pid: pid_t) -> pid_t? {
+    static func parentPid(of pid: pid_t) -> pid_t? {
+        processInfo(pid)?.kp_eproc.e_ppid
+    }
+
+    static func processInfo(_ pid: pid_t) -> kinfo_proc? {
         var info = kinfo_proc()
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var size = MemoryLayout<kinfo_proc>.stride
@@ -172,6 +153,6 @@ enum AuthCallerClassifier {
             sysctl(buf.baseAddress, UInt32(buf.count), &info, &size, nil, 0)
         }
         if result != 0 || size == 0 { return nil }
-        return info.kp_eproc.e_ppid
+        return info
     }
 }

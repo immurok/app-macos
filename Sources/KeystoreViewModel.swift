@@ -61,16 +61,11 @@ class KeystoreViewModel: ObservableObject {
         }
         gateObserver = NotificationCenter.default.addObserver(
             forName: BLEManager.fingerprintGateRequiredNotification, object: nil, queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            guard let owner = note.object as? DeviceActivityCoordinator.Token else { return }
             Task { @MainActor in
-                guard let self = self,
-                      // isLoading included so a cold-start API list fetch
-                      // (which returns WAIT_FP per entry) can pop the FP
-                      // sheet and let the user authorize the read.
-                      self.isAdding || self.isDeleting || self.isImporting
-                          || self.isExporting || self.isLoading
-                else { return }
-                self.gateController.onGateRequired()
+                guard let self, self.maintenanceToken == owner else { return }
+                self.gateController.present(title: self.gateController.title, owner: owner)
             }
         }
     }
@@ -88,24 +83,59 @@ class KeystoreViewModel: ObservableObject {
 
     // MARK: - Device ownership
 
-    /// Take the exclusive device slot for a maintenance op. Returns false
+    /// Take the exclusive device slot for a maintenance op. Returns nil
     /// (with a user-visible error) when an auth flow — or another maintenance
     /// op — is already in flight.
-    private func beginMaintenance() -> Bool {
+    private func beginMaintenance() -> DeviceActivityCoordinator.Token? {
         guard maintenanceToken == nil,
               let token = DeviceActivityCoordinator.shared.tryBegin(.keystoreMaintenance)
         else {
             showError("keys.busy.auth".localized)
-            return false
+            return nil
         }
+        ApprovalCooldown.shared.end()
         maintenanceToken = token
-        return true
+        return token
     }
 
     private func endMaintenance() {
         if let token = maintenanceToken {
             DeviceActivityCoordinator.shared.end(token)
             maintenanceToken = nil
+        }
+    }
+
+    private func runBatch(cat: KeystoreCategory, count: Int,
+                          row: @escaping (Int, @escaping KeystoreBatch.Reply) -> Void,
+                          completion: @escaping (Int) -> Void) {
+        let ble = bleManager
+        let generation = ApprovalCooldown.shared.generation
+        let current = { ApprovalCooldown.shared.generation == generation && ble.isDeviceVerified }
+        let batch = KeystoreBatch(current: current, reset: { boundary, reply in
+            ble.resetAuthorization(generation: generation, boundary: boundary, completion: reply)
+        })
+        batch.run(count: count, row: row) { [self] completed, clean in
+            func finish() {
+                Task { @MainActor in
+                    endMaintenance()
+                    gateController.resolveAndDismiss()
+                    if !clean || completed != count {
+                        showError((isDeleting ? "keys.delete.failed" : "keys.import.failed").localized)
+                    }
+                    entries = KeyNameCache.shared.entries(for: cat)
+                        .map { Entry(index: $0.index, name: $0.name, service: $0.service) }
+                        .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+                    completion(completed)
+                }
+            }
+            guard clean, current() else { finish(); return }
+            ble.getKeyCountAndChecksum(cat: cat) { count, checksum in
+                if current() {
+                    KeyNameCache.shared.setChecksum(cat: cat, count: count, checksum: checksum)
+                    if cat == .ssh { SSHKeyCache.shared.setChecksum(count: count, checksum: checksum) }
+                }
+                finish()
+            }
         }
     }
 
@@ -167,7 +197,7 @@ class KeystoreViewModel: ObservableObject {
                 // Cold-start sync silently returns nil for every name, so the
                 // cache stays incomplete (KeyNameCache.isCacheComplete=false).
                 // Run AUTH_REQUEST to refresh AUTH cooldown then resync. The
-                // existing FP-gate sheet pops via fingerprintGateRequiredNotification.
+                // sheet is presented only once we own the device.
                 if cat == .api && !KeyNameCache.shared.isCacheComplete(for: .api) {
                     self.unlockAndResyncAPI()
                     return  // isLoading stays true until retry completes
@@ -181,30 +211,68 @@ class KeystoreViewModel: ObservableObject {
     /// Trigger AUTH_REQUEST to satisfy API KEY_READ FP gate, then resync.
     /// Called when the cold-start API list fetch came back incomplete.
     private func unlockAndResyncAPI() {
-        bleManager.requestUnlock(timeout: 30.0) { [weak self] success in
+        guard let token = DeviceActivityCoordinator.shared.tryBegin(.auth) else {
+            isLoading = false
+            showError("keys.busy.auth".localized)
+            return
+        }
+        let generation = ApprovalCooldown.shared.generation
+        gateController.present(title: "keys.api".localized, owner: token)
+        bleManager.requestUnlock(owner: token, timeout: 30.0) { [weak self] success in
             Task { @MainActor in
-                guard let self = self, self.currentCat == .api else {
+                guard let self, self.currentCat == .api, success,
+                      generation == ApprovalCooldown.shared.generation else {
+                    self?.gateController.reportFailed()
                     self?.isLoading = false
+                    DeviceActivityCoordinator.shared.end(token)
                     return
                 }
-                guard success else {
-                    // User cancelled or FP gate timed out — leave list empty,
-                    // user can re-trigger by switching tabs or refresh action.
-                    self.isLoading = false
-                    return
-                }
-                // AUTH cooldown is now active; fetch will succeed.
+                self.gateController.reportSuccess()
+                // Keep ownership through the last index-addressed read.
                 KeyNameCache.shared.syncCategory(.api) {
                     Task { @MainActor in
-                        guard self.currentCat == .api else {
+                        defer {
                             self.isLoading = false
-                            return
+                            DeviceActivityCoordinator.shared.end(token)
                         }
+                        guard self.currentCat == .api, generation == ApprovalCooldown.shared.generation else { return }
                         self.entries = KeyNameCache.shared.entries(for: .api)
                             .map { Entry(index: $0.index, name: $0.name, service: $0.service) }
                             .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
-                        self.isLoading = false
                     }
+                }
+            }
+        }
+    }
+
+    /// KEY_GENERATE supplies the only fingerprint gate. Keep the maintenance
+    /// lease through the result read and local cache updates.
+    func generateSSHKey(name: String) {
+        guard let owner = beginMaintenance() else { return }
+        let generation = ApprovalCooldown.shared.generation
+        isAdding = true
+        clearError()
+        gateController.title = "ssh.generate".localized
+        bleManager.sshGenerateKey(owner: owner, name: name) { [self] result in
+            Task { @MainActor in
+                defer {
+                    isAdding = false
+                    endMaintenance()
+                }
+                guard let result, generation == ApprovalCooldown.shared.generation else {
+                    // Cancellation already dismissed this request's sheet.
+                    if gateController.owner == owner { gateController.reportFailed() }
+                    return
+                }
+                let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: result.publicKey)
+                SSHKeyCache.shared.addEntry(SSHKeyCacheEntry(
+                    index: result.idx, name: name, publicKeyBlob: blob,
+                    fingerprint: SSHKeyCache.computeFingerprint(blob: blob)
+                ))
+                if currentCat == .ssh { loadEntries(cat: .ssh) }
+                if gateController.owner == owner {
+                    gateController.successMessage = "ssh.generate.success".localized
+                    gateController.reportSuccess()
                 }
             }
         }
@@ -216,7 +284,7 @@ class KeystoreViewModel: ObservableObject {
     /// digests with the firmware's new checksum. No full re-sync required.
     func importSSHKey(name: String, imported: SSHKeyImporter.ImportedKey,
                       completion: @escaping (Bool) -> Void) {
-        guard beginMaintenance() else {
+        guard let owner = beginMaintenance() else {
             completion(false)
             return
         }
@@ -249,7 +317,7 @@ class KeystoreViewModel: ObservableObject {
               imported.publicKeyRaw.prefix(4).map { String(format: "%02x", $0) }.joined(),
               imported.privateKeyRaw.prefix(4).map { String(format: "%02x", $0) }.joined())
 
-        bleManager.writeKeyEntry(cat: .ssh, idx: 0xFF, data: entryData) { [weak self] success in
+        bleManager.writeKeyEntry(owner: owner, cat: .ssh, idx: 0xFF, data: entryData) { [weak self] success in
             guard let self = self else { return }
             if !success {
                 Task { @MainActor in
@@ -294,7 +362,7 @@ class KeystoreViewModel: ObservableObject {
     }
 
     func addEntry(cat: KeystoreCategory, data: Data, completion: @escaping (Bool) -> Void) {
-        guard beginMaintenance() else {
+        guard let owner = beginMaintenance() else {
             completion(false)
             return
         }
@@ -310,7 +378,7 @@ class KeystoreViewModel: ObservableObject {
         // safe path for SSH content beyond name.
         let (parsedName, parsedService) = Self.parseNameAndService(cat: cat, data: data)
 
-        bleManager.writeKeyEntry(cat: cat, idx: 0xFF, data: data) { [weak self] success in
+        bleManager.writeKeyEntry(owner: owner, cat: cat, idx: 0xFF, data: data) { [weak self] success in
             guard let self = self else { return }
             if success {
                 // Append locally + fetch new firmware checksum to align cache.
@@ -381,7 +449,7 @@ class KeystoreViewModel: ObservableObject {
 
     func updateEntry(cat: KeystoreCategory, idx: UInt8, name: String, service: String,
                      completion: @escaping (Bool) -> Void) {
-        guard beginMaintenance() else {
+        guard let owner = beginMaintenance() else {
             completion(false)
             return
         }
@@ -408,7 +476,7 @@ class KeystoreViewModel: ObservableObject {
             payload = Self.buildField(name, size: 32)
         }
 
-        bleManager.writeKeyEntry(cat: cat, idx: idx, data: payload) { [weak self] success in
+        bleManager.writeKeyEntry(owner: owner, cat: cat, idx: idx, data: payload) { [weak self] success in
             guard let self = self else { return }
             if success {
                 // Local rename + fetch new checksum to align (skip refetch).
@@ -444,12 +512,12 @@ class KeystoreViewModel: ObservableObject {
     }
 
     func deleteEntry(cat: KeystoreCategory, idx: UInt8) {
-        guard beginMaintenance() else { return }
+        guard let owner = beginMaintenance() else { return }
         isDeleting = true
         gateController.title = "keys.delete".localized
         clearError()
 
-        bleManager.deleteKeyEntry(cat: cat, idx: idx) { [weak self] success in
+        bleManager.deleteKeyEntry(owner: owner, cat: cat, idx: idx) { [weak self] success in
             guard let self = self else { return }
             if success {
                 // Mirror firmware's swap-delete locally + fetch new checksum.
@@ -487,68 +555,36 @@ class KeystoreViewModel: ObservableObject {
     }
 
     func deleteEntries(cat: KeystoreCategory, indices: [UInt8], completion: @escaping () -> Void) {
-        guard beginMaintenance() else {
-            completion()
-            return
-        }
+        guard !indices.isEmpty else { completion(); return }
+        guard let owner = beginMaintenance() else { completion(); return }
         isDeleting = true
         deleteProgress = 0
         deleteTotal = indices.count
         gateController.title = "keys.delete".localized
         clearError()
-
-        deleteEntriesSequentially(cat: cat, indices: indices, completion: completion)
-    }
-
-    private func deleteEntriesSequentially(cat: KeystoreCategory, indices: [UInt8], completion: @escaping () -> Void) {
-        // Descending order so each delete is either "delete last" (no swap) or
-        // a swap from the current max — both cases are correctly mirrored by
-        // applySwapDelete since it always uses the latest cached count.
+        // Mirror the device's swap-delete in descending index order.
         let sorted = indices.sorted(by: >)
-        func deleteNext(i: Int) {
-            guard i < sorted.count else {
-                // Batch done: apply final checksum once (firmware reports new
-                // digest after all deletes). Avoids N KEY_READ chain vs the
-                // old loadEntries(cat:) approach.
-                self.bleManager.getKeyCountAndChecksum(cat: cat) { count, checksum in
-                    KeyNameCache.shared.setChecksum(cat: cat, count: count, checksum: checksum)
-                    if cat == .ssh { SSHKeyCache.shared.setChecksum(count: count, checksum: checksum) }
-                    Task { @MainActor in
-                        self.isDeleting = false
-                        self.gateController.reset()
-                        self.deleteProgress = 0
-                        self.deleteTotal = 0
-                        // Repaint from cache (already swap-updated entry-by-entry)
-                        self.entries = KeyNameCache.shared.entries(for: cat)
-                            .map { Entry(index: $0.index, name: $0.name, service: $0.service) }
-                            .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
-                        // Release device ownership before completion so a
-                        // follow-up operation can immediately re-acquire.
-                        self.endMaintenance()
-                        completion()
-                    }
-                }
-                return
-            }
-            Task { @MainActor in
-                self.deleteProgress = i + 1
-            }
-            bleManager.deleteKeyEntry(cat: cat, idx: sorted[i]) { [weak self] success in
+        let ble = bleManager
+        runBatch(cat: cat, count: sorted.count, row: { [self] i, done in
+            Task { @MainActor in self.deleteProgress = i + 1 }
+            ble.deleteKeyEntry(owner: owner, cat: cat, idx: sorted[i]) { success in
                 Task { @MainActor in
-                    if let self = self, self.gateController.isPresented {
+                    if self.gateController.isPresented {
                         success ? self.gateController.reportSuccess() : self.gateController.reportFailed()
                     }
                 }
                 if success {
                     KeyNameCache.shared.applySwapDelete(cat: cat, deletedIdx: Int(sorted[i]))
-                    if cat == .ssh {
-                        SSHKeyCache.shared.applySwapDelete(deletedIdx: Int(sorted[i]))
-                    }
+                    if cat == .ssh { SSHKeyCache.shared.applySwapDelete(deletedIdx: Int(sorted[i])) }
                 }
-                deleteNext(i: i + 1)
+                done(success)
             }
-        }
-        deleteNext(i: 0)
+        }, completion: { [self] _ in
+            isDeleting = false
+            deleteProgress = 0
+            deleteTotal = 0
+            completion()
+        })
     }
 
     func refresh() {
@@ -571,14 +607,14 @@ class KeystoreViewModel: ObservableObject {
     /// completion 带 expected（设备端条目总数）：单条读失败会被跳过，调用方
     /// 必须比对 entries.count 与 expected——缺条的备份文件比没有备份更危险。
     func readAllOTPEntries(completion: @escaping (_ entries: [(name: String, service: String, secret: Data)], _ expected: Int) -> Void) {
-        guard beginMaintenance() else {
+        guard let owner = beginMaintenance() else {
             completion([], 0)
             return
         }
         isExporting = true
-        gateController.present(title: "keys.export".localized)
+        gateController.present(title: "keys.export".localized, owner: owner)
         let ble = bleManager
-        ble.requestUnlock(timeout: 30.0) { [weak self] success in
+        ble.requestFreshUnlock(owner: owner, timeout: 25.0) { [weak self] success in
             Task { @MainActor in
                 guard let self = self else { return }
                 if success {
@@ -639,56 +675,15 @@ class KeystoreViewModel: ObservableObject {
     /// Import OTP entries serially (KEY_COMMIT has its own FP gate; rolling cooldown covers batch)
     func importOTPEntries(_ entries: [(name: String, service: String, secret: Data)],
                           completion: @escaping (Int) -> Void) {
-        guard beginMaintenance() else {
-            completion(0)
-            return
-        }
+        guard !entries.isEmpty else { completion(0); return }
+        guard let owner = beginMaintenance() else { completion(0); return }
         isImporting = true
         importProgress = 0
         importTotal = entries.count
         gateController.title = "keys.import".localized
-
-        writeOTPEntriesSequentially(entries, completion: completion)
-    }
-
-    private func writeOTPEntriesSequentially(_ entries: [(name: String, service: String, secret: Data)],
-                                              completion: @escaping (Int) -> Void) {
         let ble = bleManager
-        var successCount = 0
-        func writeNext(index: Int) {
-            guard index < entries.count else {
-                // SwiftUI render race guard: ensure final 128/128 paints
-                // before isImporting=false hides the progress bar.
-                Task { @MainActor in
-                    self.importProgress = self.importTotal
-                }
-                // Batch done — fetch new firmware checksum once to align cache
-                // (each entry has been applyAdd'd locally below).
-                ble.getKeyCountAndChecksum(cat: .otp) { count, checksum in
-                    KeyNameCache.shared.setChecksum(cat: .otp, count: count, checksum: checksum)
-                    // Device work is done — release ownership now, before the
-                    // 0.3s UI-repaint delay below.
-                    Task { @MainActor [weak self] in
-                        self?.endMaintenance()
-                        completion(successCount)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                        Task { @MainActor in
-                            guard let self = self else { return }
-                            self.isImporting = false
-                            self.gateController.reset()
-                            // Repaint from cache (already populated by applyAdd)
-                            self.entries = KeyNameCache.shared.entries(for: .otp)
-                                .map { Entry(index: $0.index, name: $0.name, service: $0.service) }
-                                .sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
-                        }
-                    }
-                }
-                return
-            }
-            Task { @MainActor in
-                self.importProgress = index + 1
-            }
+        runBatch(cat: .otp, count: entries.count, row: { [self] index, done in
+            Task { @MainActor in self.importProgress = index + 1 }
             let e = entries[index]
             let nameData = Self.buildField(e.name, size: 30)
             let serviceData = Self.buildField(e.service, size: 30)
@@ -697,22 +692,24 @@ class KeystoreViewModel: ObservableObject {
             secretData.replaceSubrange(0..<len, with: e.secret.prefix(len))
             let entryData = nameData + serviceData + secretData
 
-            ble.writeKeyEntry(cat: .otp, idx: 0xFF, data: entryData) { [weak self] success in
+            ble.writeKeyEntry(owner: owner, cat: .otp, idx: 0xFF, data: entryData) { [weak self] success in
                 Task { @MainActor in
                     if let self = self, self.gateController.isPresented {
                         success ? self.gateController.reportSuccess() : self.gateController.reportFailed()
                     }
                 }
                 if success {
-                    successCount += 1
                     // Append to cache locally — saves one full refetch at end.
                     _ = KeyNameCache.shared.applyAdd(cat: .otp, name: e.name,
                                                      service: e.service)
                 }
-                writeNext(index: index + 1)
+                done(success)
             }
-        }
-        writeNext(index: 0)
+        }, completion: { [self] total in
+            importProgress = total
+            isImporting = false
+            completion(total)
+        })
     }
 
     // MARK: - Helpers

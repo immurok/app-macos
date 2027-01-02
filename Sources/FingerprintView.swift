@@ -1,3 +1,4 @@
+import AuthInjectionKit
 import SwiftUI
 import FirmwareUpdateKit
 import Combine
@@ -32,8 +33,8 @@ struct FingerprintView: View {
         .sheet(isPresented: $viewModel.isEnrolling) {
             EnrollmentSheet(viewModel: viewModel)
         }
-        .sheet(isPresented: $viewModel.gateController.isPresented) {
-            FingerprintGateSheet(controller: viewModel.gateController)
+        .sheet(item: viewModel.gateController.sheetItem) { presentation in
+            FingerprintGateSheet(controller: viewModel.gateController, presentation: presentation)
         }
         .background(
             // Hidden button for CMD+R shortcut
@@ -703,6 +704,7 @@ class FingerprintViewModel: ObservableObject {
         NSLog("FingerprintView: Cache invalidated externally")
     }
 
+    private var enrollmentOwner: DeviceActivityCoordinator.Token?
     private var gateObserver: Any?
     private var enrollObserver: Any?
 
@@ -715,17 +717,13 @@ class FingerprintViewModel: ObservableObject {
         // When device requires FP verification before executing a command
         gateObserver = NotificationCenter.default.addObserver(
             forName: BLEManager.fingerprintGateRequiredNotification, object: nil, queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            guard let owner = note.object as? DeviceActivityCoordinator.Token else { return }
             Task { @MainActor in
-                guard let self = self else { return }
-                // Gate sheet handles FP verification UI for both delete and enroll
-                if self.isLoading || self.currentEnrollSlot != nil {
-                    self.gateController.onGateRequired()
-                }
-                // 设备对 ENROLL_START 回了 WAIT_FP：门过之后先进「换手指」过渡。
-                if self.currentEnrollSlot != nil {
-                    self.handoff.arm()
-                }
+                guard let self, self.enrollmentOwner == owner, self.currentEnrollSlot != nil,
+                      DeviceActivityCoordinator.shared.currentToken == owner else { return }
+                self.gateController.present(title: "fingerprint.add".localized, owner: owner)
+                self.handoff.arm()
             }
         }
 
@@ -735,7 +733,6 @@ class FingerprintViewModel: ObservableObject {
             forName: BLEManager.enrollStatusNotification, object: nil, queue: .main
         ) { [weak self] note in
             guard let payload = EnrollStatusPayload(note) else { return }
-            let (event, current, total) = (payload.event, payload.current, payload.total)
             Task { @MainActor in
                 // isArmed：门刚过、completion 还没把 isEnrolling 置 true 时到达的帧
                 // 也要让过渡状态机看到（见 EnrollHandoff.frame 的 .armed 分支）。
@@ -814,6 +811,7 @@ class FingerprintViewModel: ObservableObject {
             enrollmentStatus = "enroll.adjust.messy".localized
             overlapNudge &+= 1
         case .complete:
+            enrollmentOwner = nil
             NSLog("FingerprintView: enrollment complete, old bitmap=0x%02X", fingerprintBitmap)
             isEnrolling = false
             enrollmentProgress = total
@@ -829,6 +827,7 @@ class FingerprintViewModel: ObservableObject {
             NSLog("FingerprintView: new bitmap=0x%02X (cached)", fingerprintBitmap)
             showAlert(title: "enroll.success".localized, message: "enroll.success.message".localized)
         case .failed:
+            enrollmentOwner = nil
             isEnrolling = false
             currentEnrollSlot = nil
             // 失败帧的 current 是原因码（固件 1.8.9+，见 EnrollFailReason）。
@@ -925,6 +924,11 @@ class FingerprintViewModel: ObservableObject {
             guard alert.runModalOverSettings() == .alertFirstButtonReturn else { return }
         }
 
+        guard let owner = DeviceActivityCoordinator.shared.tryBegin(.enrollment) else {
+            showAlert(title: "fingerprint.add".localized, message: "keys.busy.auth".localized)
+            return
+        }
+        enrollmentOwner = owner
         isLoading = true  // Immediately block UI to prevent duplicate clicks
         currentEnrollSlot = slot
         enrollmentProgress = 0
@@ -933,17 +937,20 @@ class FingerprintViewModel: ObservableObject {
 
         // If fingerprints already enrolled, firmware requires FP verification first
         if fingerprintCount > 0 {
-            gateController.present(title: "fingerprint.add".localized,
+            gateController.present(title: "fingerprint.add".localized, owner: owner,
                                    hint: "enroll.verify.hint".localized,
                                    onCancel: { [weak self] in
+                self?.enrollmentOwner = nil
                 self?.currentEnrollSlot = nil
+                self?.endHandoff()
                 self?.isLoading = false
             })
         }
 
-        bleManager.startEnrollment(slotId: UInt8(slot)) { [weak self] success in
+        bleManager.startEnrollment(slotId: UInt8(slot), owner: owner) { [weak self] success in
             Task { @MainActor in
-                guard let self = self else { return }
+                guard let self, self.enrollmentOwner == owner else { return }
+                if !success { self.enrollmentOwner = nil }
                 self.isLoading = false
                 if success {
                     // Gate succeeded (or wasn't needed) — transition to enrollment sheet.
@@ -960,9 +967,6 @@ class FingerprintViewModel: ObservableObject {
                     if self.enrollViaGate { self.startHandoffDwell() }
                 } else {
                     self.endHandoff()
-                    // 用户主动 cancel 时 controller.cancel() 的 onCancel 已经
-                    // 把 currentEnrollSlot 清空; cancelGateAndRelease 会用
-                    // false invoke 这个 completion. 不弹错误也不 reportFailed.
                     guard self.currentEnrollSlot != nil else { return }
                     if self.gateController.isPresented {
                         self.gateController.reportFailed()
@@ -991,15 +995,20 @@ class FingerprintViewModel: ObservableObject {
         // 破坏性按钮会被画成不可见，弹窗只剩「取消」。
         guard confirm.runModalOverSettings() == .alertFirstButtonReturn else { return }
 
+        guard !gateController.isPresented, let owner = DeviceActivityCoordinator.shared.tryBegin(.auth) else {
+            showAlert(title: "fingerprint.delete.gate.title".localized(name), message: "keys.busy.auth".localized)
+            return
+        }
         isLoading = true
-        gateController.present(title: "fingerprint.delete.gate.title".localized(name),
+        gateController.present(title: "fingerprint.delete.gate.title".localized(name), owner: owner,
                                onCancel: { [weak self] in
             self?.isLoading = false
         })
 
-        bleManager.deleteFingerprint(slotId: UInt8(slot)) { [weak self] success in
+        bleManager.deleteFingerprint(slotId: UInt8(slot), owner: owner) { [weak self] success in
             NSLog("FingerprintView: deleteFingerprint callback, success=%d", success ? 1 : 0)
             DispatchQueue.main.async {
+                defer { DeviceActivityCoordinator.shared.end(owner) }
                 guard let self = self else { return }
                 NSLog("FingerprintView: updating UI, old bitmap=0x%02X", self.fingerprintBitmap)
                 self.isLoading = false
@@ -1025,22 +1034,15 @@ class FingerprintViewModel: ObservableObject {
         enrollmentProgress = 0
         currentEnrollSlot = nil
         endHandoff()
-        bleManager.cancelEnrollment()
+        if let owner = enrollmentOwner { bleManager.cancelEnrollment(owner: owner) }
+        enrollmentOwner = nil
     }
 
     func testFingerprint() {
         guard bleManager.deviceState.isConnected, !gateController.isPresented else { return }
 
-        gateController.present(title: "fingerprint.test".localized)
-
-        bleManager.requestUnlock(timeout: 30.0) { [weak self] success in
-            Task { @MainActor in
-                if success {
-                    self?.gateController.reportSuccess()
-                } else {
-                    self?.gateController.reportFailed()
-                }
-            }
+        if !gateController.testFingerprint() {
+            showAlert(title: "fingerprint.test".localized, message: "keys.busy.auth".localized)
         }
     }
 

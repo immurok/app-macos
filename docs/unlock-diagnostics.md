@@ -1,8 +1,8 @@
 # Screen unlock diagnostics for issue #13
 
-> These instructions apply to the `diag/macos-unlock-13-alpha3` branch. Check out that branch before running the build commands. The standard build on `main` does not include the wizard.
+> The wizard requires a dedicated build with `UNLOCK_DIAGNOSTICS`. Standard builds include the permission checks and omit the wizard.
 
-Version 1.6.19-alpha.3 helps investigate Mac lock screen failures with and without Platform SSO. The wizard pauses regular fingerprint unlock while you test. Each password attempt requires your approval. You can skip all password attempts and still share a useful report.
+The wizard helps investigate Mac lock screen failures with and without Platform SSO. It pauses regular fingerprint unlock while you test. Each password attempt requires your approval. You can skip all password attempts and still share a useful report.
 
 ## Run the tests
 
@@ -16,11 +16,16 @@ Version 1.6.19-alpha.3 helps investigate Mac lock screen failures with and witho
 
 ## Read the report
 
-Schema version 3 records access checks on the desktop and again after locking. The `ax` field records Accessibility trust and `post` records the event posting preflight. A failed check stops testing and records the stage and reason. It cannot identify a specific enterprise policy.
+Schema 4 records Accessibility trust (`ax`) and the keyboard event posting preflight (`post`) on the desktop and again after locking. The published alpha.3 report used schema 3 and stopped before manual observation when either check failed.
+
+An unsuccessful Accessibility check stops the round. If only the posting preflight fails during the manual round, the wizard skips all global input and password tests. It records the observed foreground lock app category (`target`) and its per-app Accessibility grant (`targetAX`) when available. If permission for that app cannot be confirmed, export the manual report. Do not expand your permissions to continue.
+
+If macOS confirms per-app access, choose **Allow one targeted test character** to try the optional marker. This measures whether the character appears with your current permissions. A dot alone cannot validate password entry or unlock. The regular app skips screen unlock when the posting preflight fails.
 
 | Round | What the wizard does |
 | --- | --- |
 | manual | Records focus changes during manual unlock. |
+| scopedMarker | Keeps the foreground unchanged and rechecks the observed app, Apple signature, visible window, focus and per-app access. Attempts one character addressed to the foreground process. Ends without loading a password, pressing Return or offering verification. |
 | focus | Tries to activate the lock window without typing, then proceeds to markers. |
 | baseline | Uses the regular display wake, lock window, activation, Apple Watch, modifier and keyboard handling. Requires a trusted system process, a visible window and secure focus. Allows about three seconds after the fingerprint match. Observes the two-second retry point without resubmitting or counting a failure toward automatic suspension. |
 | A | Attempts activation, then sends one Unicode marker. |
@@ -48,6 +53,12 @@ swift test --build-system native -Xswiftc -DUNLOCK_DIAGNOSTICS --filter UnlockPl
 swift build --build-system native -c release --product immurokApp
 ```
 
-Check that the regular build has no wizard. In the signing environment, run `VERSION=1.6.19-alpha.3 packaging/build-pkg.sh` to build the diagnostic package. The packaging script enables `UNLOCK_DIAGNOSTICS` only for this version. The package includes the app, CLI and PAM module. The wizard itself leaves PAM, firmware, enterprise policies and system authentication rules unchanged.
+Check that the regular build has no wizard. To compile the diagnostic executable in a separate directory, run the following command from the repository root.
+
+```sh
+swift build --scratch-path .build/unlock-diagnostics --build-system native -c release --product immurokApp -Xswiftc -DUNLOCK_DIAGNOSTICS
+```
+
+This command builds the executable only. Use a signed diagnostic app bundle for testing on a Mac.
 
 On a Mac, test access loss before and after locking, PAM priority, repeated touches, immediate relocking, delayed callbacks after stopping, Apple Watch and a Mac without SSO. Verify that no extra password attempts occur.

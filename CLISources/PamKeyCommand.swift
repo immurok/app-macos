@@ -1,3 +1,4 @@
+import ApprovalKit
 /*
  * PamKeyCommand.swift - `imk pam-key install|remove|status`
  *

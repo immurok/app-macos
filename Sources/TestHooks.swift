@@ -263,7 +263,7 @@ final class TestHooks {
             if alive { conn.send("FP:FAIL:\(left)") }
         }, compose: { a, b in { a($0); b($0) } }) {
             result = waitFor(timeout + 2) { done in
-                ble.requestUnlock(timeout: timeout) { ok in done(ok) }
+                ble.requestUnlock(owner: token, timeout: timeout) { ok in done(ok) }
             }
             stateLock.lock(); live = false; stateLock.unlock()
         }
@@ -280,7 +280,8 @@ final class TestHooks {
         // cancelGate() 只是把 GATE_CANCEL 排到 AUTH_REQUEST 的队列 hold 后面，TEST:GATE 期间
         // 永远发不出去；cancelUnlock() 才会真正发送取消、把 pending completion 置 false 并
         // 释放 hold（BLEManager.swift ~453-470）。
-        ble.cancelUnlock(); conn.send("OK")
+        if let owner = DeviceActivityCoordinator.shared.currentToken { ble.cancelUnlock(owner: owner) }
+        conn.send("OK")
     }
 
     private var enrollCancelled = false
@@ -288,8 +289,7 @@ final class TestHooks {
     private func handleEnroll(_ conn: TestConn, _ req: TestRequest) {
         guard ble.testIsConnected else { conn.send("ERR:NOT_CONNECTED"); return }
         guard let s = req.args.first, let slot = UInt8(s) else { conn.send("ERR:BAD_ARGS"); return }
-        guard let token = DeviceActivityCoordinator.shared.tryBegin(.auth) else { conn.send("ERR:BUSY"); return }
-        defer { DeviceActivityCoordinator.shared.end(token) }
+        // startEnrollment owns the coordinator until the device reports a terminal event.
         enrollCancelled = false
         let sem = DispatchSemaphore(value: 0)
         let stateLock = NSLock()
@@ -310,10 +310,14 @@ final class TestHooks {
         }
         chain(\.onEnrollStatus, mine, compose: { a, b in { a($0, $1, $2); b($0, $1, $2) } }) {
             // 已有认证指纹时 ENROLL_START 也要过门，主机侧门超时 30s；+5s 余量
-            let started = waitFor(35) { done in ble.startEnrollment(slotId: slot) { done($0) } } ?? false
+            guard let owner = DeviceActivityCoordinator.shared.tryBegin(.enrollment) else {
+                stateLock.lock(); terminal = "ERR:BUSY"; stateLock.unlock()
+                return
+            }
+            let started = waitFor(35) { done in ble.startEnrollment(slotId: slot, owner: owner) { done($0) } } ?? false
             if !started {
                 // 别把设备晾在一个没人接的门上
-                ble.cancelGateAndRelease()
+                ble.cancelGateAndRelease(owner: owner)
                 stateLock.lock(); terminal = "ERR:START_FAILED"; stateLock.unlock()
             } else {
                 conn.send("STARTED")
@@ -339,7 +343,10 @@ final class TestHooks {
 
     private func handleEnrollCancel(_ conn: TestConn) {
         enrollCancelled = true
-        let ok = waitFor(5) { done in ble.cancelEnrollment { done($0) } } ?? false
+        guard let owner = DeviceActivityCoordinator.shared.currentToken, owner.activity == .enrollment else {
+            conn.send("ERR:CANCEL_FAILED"); return
+        }
+        let ok = waitFor(5) { done in ble.cancelEnrollment(owner: owner) { done($0) } } ?? false
         conn.send(ok ? "OK" : "ERR:CANCEL_FAILED")
     }
 
@@ -364,7 +371,9 @@ final class TestHooks {
             stateLock.lock(); let alive = live; stateLock.unlock()
             if alive { conn.send("FP:FAIL:\(left)") }
         }, compose: { a, b in { a($0); b($0) } }) {
-            ok = waitFor(35) { done in ble.deleteFingerprint(slotId: slot) { done($0) } }
+            ok = FingerprintGateWait.run(start: { done in
+                ble.deleteFingerprint(slotId: slot, owner: token, completion: done)
+            }, cancel: { ble.cancelGateAndRelease(owner: token) })
             stateLock.lock(); live = false; stateLock.unlock()
         }
         switch ok {
@@ -434,8 +443,8 @@ final class TestHooks {
             stateLock.lock(); let alive = live; stateLock.unlock()
             if alive { conn.send("FP:FAIL:\(left)") }
         }, compose: { a, b in { a($0); b($0) } }) {
-            // 门超时 startGateTimeout() 硬编码 30s，+10s 余量。
-            ok = waitFor(40) { done in ble.clearSlot(slot) { done($0) } }
+            // Allow time for both the gate and cancellation.
+            ok = waitFor(40) { done in ble.clearSlot(slot, owner: token) { done($0) } }
             stateLock.lock(); live = false; stateLock.unlock()
         }
         conn.send(ok == true ? "OK" : (ok == false ? "ERR:DENIED" : "ERR:TIMEOUT"))
@@ -477,7 +486,7 @@ final class TestHooks {
                 }, compose: { a, b in { a($0); b($0) } }) {
                     // N 个分块（默认各 5s）+ commit 命中门时最长 30s：api 类目最多
                     // 3 块 → 15s + 30s = 45s，取 50s 留 5s 余量。
-                    ok = waitFor(50) { done in ble.writeKeyEntry(cat: c, idx: idx, data: Data(bytes)) { done($0) } }
+                    ok = waitFor(50) { done in ble.writeKeyEntry(owner: token, cat: c, idx: idx, data: Data(bytes)) { done($0) } }
                     stateLock.lock(); live = false; stateLock.unlock()
                 }
                 conn.send(ok == true ? "OK" : (ok == false ? "ERR:WRITE_FAILED" : "ERR:TIMEOUT"))
@@ -512,13 +521,13 @@ final class TestHooks {
                 if alive { conn.send("FP:FAIL:\(left)") }
             }, compose: { a, b in { a($0); b($0) } }) {
                 // 门超时 30s，+10s 余量，与 SLOT_CLEAR 一致。
-                ok = waitFor(40) { done in ble.deleteKeyEntry(cat: c, idx: idx) { done($0) } }
+                ok = waitFor(40) { done in ble.deleteKeyEntry(owner: token, cat: c, idx: idx) { done($0) } }
                 stateLock.lock(); live = false; stateLock.unlock()
             }
             conn.send(ok == true ? "OK" : (ok == false ? "ERR:DELETE_FAILED" : "ERR:TIMEOUT"))
         case "SIGN":
             guard a.count >= 2, let idx = UInt8(a[0]), let h = TestHooks.bytes(a[1]), h.count == 32 else { conn.send("ERR:BAD_ARGS"); return }
-            gatedData(conn) { done in ble.sshSign(idx: idx, hash: Data(h)) { done($0) } }
+            gatedData(conn) { owner, done in ble.sshSign(owner: owner, idx: idx, hash: Data(h)) { done($0) } }
         case "GETPUB":
             guard let idx = a.first.flatMap(UInt8.init) else { conn.send("ERR:BAD_ARGS"); return }
             // 无门；sendCommand 默认 5s + readResultBuffer 单块默认 5s，+10s 余量。
@@ -526,10 +535,10 @@ final class TestHooks {
             conn.send(d.map { "OK:" + TestHooks.hex($0) } ?? "ERR:FAILED")
         case "GENERATE":
             guard let name = a.first, !name.isEmpty else { conn.send("ERR:BAD_ARGS"); return }
-            gatedString(conn) { done in ble.sshGenerateKey(name: name) { done($0.map { "\($0.idx):" + TestHooks.hex($0.publicKey) }) } }
+            gatedString(conn) { owner, done in ble.sshGenerateKey(owner: owner, name: name) { done($0.map { "\($0.idx):" + TestHooks.hex($0.publicKey) }) } }
         case "OTP":
             guard let idx = a.first.flatMap(UInt8.init) else { conn.send("ERR:BAD_ARGS"); return }
-            gatedString(conn) { done in ble.requestOTP(idx: idx) { done($0) } }
+            gatedString(conn) { owner, done in ble.requestOTP(owner: owner, idx: idx) { done($0) } }
         default: conn.send("ERR:UNKNOWN_TEST_COMMAND")
         }
     }
@@ -537,7 +546,7 @@ final class TestHooks {
     /// 门内命令的公共壳（Data 结果）：拿活动锁、转发 FP:FAIL、50s 内等结果。
     /// 泛型版本在 `case .some(.some(let v as Data))` 上会被 Swift 拒绝做 as 转换
     /// （嵌套 Optional<Optional<T>> 里对 T 做 as 转换），所以按结果类型拆成两个具体版本。
-    private func gatedData(_ conn: TestConn, _ body: (@escaping (Data?) -> Void) -> Void) {
+    private func gatedData(_ conn: TestConn, _ body: (DeviceActivityCoordinator.Token, @escaping (Data?) -> Void) -> Void) {
         guard let token = DeviceActivityCoordinator.shared.tryBegin(.auth) else { conn.send("ERR:BUSY"); return }
         defer { DeviceActivityCoordinator.shared.end(token) }
         let stateLock = NSLock()
@@ -549,7 +558,7 @@ final class TestHooks {
         }, compose: { a, b in { a($0); b($0) } }) {
             // 门超时 30s + readResultBuffer 分块读（默认各 5s，最多约 2 块）
             // ≈ 40s 最坏情况，50s 留 10s 余量。
-            out = waitFor(50) { done in body { done($0) } }
+            out = waitFor(50) { done in body(token) { done($0) } }
             stateLock.lock(); live = false; stateLock.unlock()
         }
         switch out {
@@ -560,7 +569,7 @@ final class TestHooks {
     }
 
     /// 门内命令的公共壳（String 结果），同上。
-    private func gatedString(_ conn: TestConn, _ body: (@escaping (String?) -> Void) -> Void) {
+    private func gatedString(_ conn: TestConn, _ body: (DeviceActivityCoordinator.Token, @escaping (String?) -> Void) -> Void) {
         guard let token = DeviceActivityCoordinator.shared.tryBegin(.auth) else { conn.send("ERR:BUSY"); return }
         defer { DeviceActivityCoordinator.shared.end(token) }
         let stateLock = NSLock()
@@ -572,7 +581,7 @@ final class TestHooks {
         }, compose: { a, b in { a($0); b($0) } }) {
             // 门超时 30s + readResultBuffer（GENERATE 最坏情况约 45s：门 30s +
             // 分块读 ~2 块 × 5s + 若干重试余量），50s 留够。
-            out = waitFor(50) { done in body { done($0) } }
+            out = waitFor(50) { done in body(token) { done($0) } }
             stateLock.lock(); live = false; stateLock.unlock()
         }
         switch out {

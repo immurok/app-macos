@@ -128,7 +128,8 @@ final class ClientDisconnectWatcher {
             return
         }
         finished = true
-        lock.unlock()
+        // stop() must wait until this callback has issued cancellation.
         onDisconnect()
+        lock.unlock()
     }
 }

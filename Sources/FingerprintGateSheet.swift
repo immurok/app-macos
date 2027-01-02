@@ -1,3 +1,4 @@
+import AuthInjectionKit
 import SwiftUI
 
 // MARK: - Gate State
@@ -21,9 +22,24 @@ enum GateFailureReason {
 
 // MARK: - Gate Controller
 
+struct FingerprintGatePresentation: Identifiable, Equatable {
+    let id = UUID()
+    let owner: DeviceActivityCoordinator.Token
+}
+
 @MainActor
 class FingerprintGateController: ObservableObject {
-    @Published var isPresented = false
+    @Published private(set) var presentation: FingerprintGatePresentation?
+    var isPresented: Bool { presentation != nil }
+    var owner: DeviceActivityCoordinator.Token? { presentation?.owner }
+
+    var sheetItem: Binding<FingerprintGatePresentation?> {
+        let displayed = presentation
+        return Binding(get: { self.presentation }, set: { item in
+            guard item == nil, let displayed, self.presentation == displayed else { return }
+            self.dismiss(displayed)
+        })
+    }
     @Published var state: FingerprintGateState = .waiting
     @Published var countdown: Int = 30
     @Published var title: String = ""
@@ -43,30 +59,40 @@ class FingerprintGateController: ObservableObject {
 
     private let bleManager = BLEManager.shared
 
+    func testFingerprint() -> Bool {
+        guard !isPresented, let token = DeviceActivityCoordinator.shared.tryBegin(.auth) else { return false }
+        present(title: "fingerprint.test".localized, owner: token)
+        bleManager.requestUnlock(owner: token, timeout: 30) { [weak self] success in
+            Task { @MainActor in
+                defer { DeviceActivityCoordinator.shared.end(token) }
+                guard let self, self.owner == token else { return }
+                success ? self.reportSuccess() : self.reportFailed()
+            }
+        }
+        return true
+    }
+
     // MARK: - Present
 
     /// Show gate sheet for FP verification, auto-dismiss on success
-    func present(title: String, hint: String? = nil, onCancel: (() -> Void)? = nil) {
-        guard !isPresented else { return }
+    func present(title: String, owner: DeviceActivityCoordinator.Token, hint: String? = nil, onCancel: (() -> Void)? = nil) {
+        guard DeviceActivityCoordinator.shared.currentToken == owner else { return }
+        if isPresented {
+            if self.owner == owner {
+                switch state {
+                case .waiting, .attemptFailed, .processing: return
+                case .failed, .success: break
+                }
+            }
+            cleanup()
+        }
         self.title = title
         self.hint = hint
         self.onCancel = onCancel
         self.state = .waiting
         self.failureReason = .generic
         self.countdown = Self.timeout
-        self.isPresented = true
-        hookAttemptCallback()
-        startCountdown()
-    }
-
-    /// Called when fingerprintGateRequiredNotification fires — shows sheet if not already shown
-    func onGateRequired() {
-        guard !isPresented else { return }
-        hint = nil
-        state = .waiting
-        failureReason = .generic
-        countdown = Self.timeout
-        isPresented = true
+        presentation = FingerprintGatePresentation(owner: owner)
         hookAttemptCallback()
         startCountdown()
     }
@@ -82,6 +108,7 @@ class FingerprintGateController: ObservableObject {
     func reportSuccess() {
         guard isPresented else { return }
         countdownTask?.cancel()
+        unhookCallbacks()
         state = .success
         // Quick dismiss (0.4s = icon transition 0.3s + brief dwell). 1.5s
         // would block any progress UI the caller pops up immediately after
@@ -99,29 +126,33 @@ class FingerprintGateController: ObservableObject {
         } else {
             failureReason = reason
         }
+        unhookCallbacks()
         state = .failed
         countdownTask?.cancel()
         // Keep 1.5s for failure — user needs time to read the reason.
         scheduleAutoDismiss(1.5)
     }
 
-    func cancel() {
+    func dismiss(_ displayed: FingerprintGatePresentation) {
+        guard presentation == displayed else { return }
+        switch state {
+        case .waiting, .attemptFailed: cancel(displayed)
+        case .processing, .success, .failed: resolveAndDismiss()
+        }
+    }
+
+    func cancel(_ displayed: FingerprintGatePresentation) {
+        guard presentation == displayed else { return }
+        let owner = displayed.owner
         let cb = onCancel
         cleanup()
-        isPresented = false
-        // 必须用 cancelGateAndRelease 而不是 cancelGate, 否则 ENROLL_START /
-        // DELETE_FP / KEY_SIGN / AUTH_REQUEST 等返回 WAIT_FP 后 hold 住的
-        // 命令队列让 gateCancel 进队不出队, 固件不知道要取消.
-        bleManager.cancelGateAndRelease()
+        bleManager.cancelGateAndRelease(owner: owner)
         cb?()
     }
 
     func reset() {
-        // 防御性: 任何 reset 路径 (断连等) 都发一次 cancel.
-        // cancelGateAndRelease 内部 guard isConnected, 断连时 no-op 安全.
-        bleManager.cancelGateAndRelease()
-        cleanup()
-        isPresented = false
+        if let owner { bleManager.cancelGateAndRelease(owner: owner) }
+        resolveAndDismiss()
     }
 
     /// 门禁已**成功**解决后的收尾 (例如 ENROLL_START 解锁、首次登记无门禁)。
@@ -130,26 +161,25 @@ class FingerprintGateController: ObservableObject {
     /// (即"验证后闪红 + 第 1 次采集无绿闪"的 App 侧成因)。
     func resolveAndDismiss() {
         cleanup()
-        isPresented = false
     }
 
     // MARK: - Private
 
     private func hookAttemptCallback() {
-        guard !callbackHooked else { return }
+        guard !callbackHooked, let displayed = presentation else { return }
         callbackHooked = true
         previousAttemptFailedCallback = bleManager.onFingerprintAttemptFailed
         previousGateApprovedCallback = bleManager.onFingerprintGateApproved
         bleManager.onFingerprintAttemptFailed = { [weak self] remaining in
             Task { @MainActor in
-                guard let self = self, self.isPresented else { return }
+                guard let self, self.presentation == displayed, self.callbackHooked else { return }
                 if remaining <= 0 {
                     self.reportFailed(reason: .attempts)
                 } else {
                     self.state = .attemptFailed(remaining: remaining)
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        if case .attemptFailed = self.state {
+                        if self.presentation == displayed, case .attemptFailed = self.state {
                             self.state = .waiting
                         }
                     }
@@ -158,6 +188,7 @@ class FingerprintGateController: ObservableObject {
         }
         bleManager.onFingerprintGateApproved = { [weak self] in
             Task { @MainActor in
+                guard self?.presentation == displayed, self?.callbackHooked == true else { return }
                 self?.reportProcessing()
             }
         }
@@ -166,15 +197,23 @@ class FingerprintGateController: ObservableObject {
     private func cleanup() {
         countdownTask?.cancel()
         autoDismissTask?.cancel()
+        unhookCallbacks()
+        presentation = nil
+        onCancel = nil
+        successMessage = nil
+    }
+
+    private func unhookCallbacks() {
         if callbackHooked {
-            bleManager.onFingerprintAttemptFailed = previousAttemptFailedCallback
-            bleManager.onFingerprintGateApproved = previousGateApprovedCallback
+            let current = DeviceActivityCoordinator.shared.currentToken
+            if current == nil || current == owner {
+                bleManager.onFingerprintAttemptFailed = previousAttemptFailedCallback
+                bleManager.onFingerprintGateApproved = previousGateApprovedCallback
+            }
             previousAttemptFailedCallback = nil
             previousGateApprovedCallback = nil
             callbackHooked = false
         }
-        onCancel = nil
-        successMessage = nil
     }
 
     private func startCountdown() {
@@ -190,6 +229,7 @@ class FingerprintGateController: ObservableObject {
             guard let self = self, self.isPresented, !Task.isCancelled else { return }
             switch self.state {
             case .waiting, .attemptFailed:
+                if let owner = self.owner { self.bleManager.cancelGateAndRelease(owner: owner) }
                 self.reportFailed(reason: .timeout)
             case .processing, .success, .failed:
                 break
@@ -203,7 +243,6 @@ class FingerprintGateController: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard let self = self, !Task.isCancelled else { return }
             self.cleanup()
-            self.isPresented = false
         }
     }
 }
@@ -212,6 +251,7 @@ class FingerprintGateController: ObservableObject {
 
 struct FingerprintGateSheet: View {
     @ObservedObject var controller: FingerprintGateController
+    let presentation: FingerprintGatePresentation
 
     private var progress: CGFloat {
         CGFloat(controller.countdown) / CGFloat(FingerprintGateController.timeout)
@@ -317,7 +357,7 @@ struct FingerprintGateSheet: View {
             switch controller.state {
             case .waiting, .attemptFailed:
                 Button("alert.cancel".localized) {
-                    controller.cancel()
+                    controller.cancel(presentation)
                 }
                 .keyboardShortcut(.cancelAction)
 
@@ -333,16 +373,7 @@ struct FingerprintGateSheet: View {
         .frame(width: 280, height: 320)
         .interactiveDismissDisabled()
         .onDisappear {
-            // 防御性: sheet 因外部原因关闭 (主窗口被 ⌘W / app 进程异常退出 /
-            // 上层 isPresented 被直接 reset) 时, 如果固件还在 waiting 状态,
-            // 主动发 GATE_CANCEL 避免固件 pending_cmd 一直挂着. processing
-            // 表示固件已 ack 命令开始 EXEC, success/failed 表示已自然结束.
-            switch controller.state {
-            case .waiting, .attemptFailed:
-                BLEManager.shared.cancelGateAndRelease()
-            case .processing, .success, .failed:
-                break
-            }
+            controller.dismiss(presentation)
         }
     }
 }

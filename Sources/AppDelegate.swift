@@ -217,9 +217,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        bleManager.onUnlockResult = { success in
-            NSLog("Unlock result: %@", success ? "approved" : "denied")
-        }
     }
 
     // MARK: - PAM Server
@@ -274,6 +271,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Fingerprint Match Handler
 
+    static var deviceBusyForUnlock: Bool {
+        DeviceActivityCoordinator.shared.currentActivity != nil ||
+            BLEManager.shared.isCleaningUpAuthorization
+    }
+
     private func handleFingerprintMatch(pageId: UInt16) {
         // Reject if device not verified (challenge-response failed)
         guard BLEManager.shared.isDeviceVerified else {
@@ -282,21 +284,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // Check if there's a pending PAM request
-        if pamSocketServer?.hasPendingRequest() == true {
-            NSLog("Approving pending PAM request")
-            Task { @MainActor in LogManager.shared.log("PAM auth passed") }
-            lastAuthFlowAt = Date()
-            pamSocketServer?.approvePendingRequest()
-            return
-        }
+        // A proactive match is never evidence for an outstanding request.
+        guard !Self.deviceBusyForUnlock else { return }
 
         #if UNLOCK_DIAGNOSTICS
         // BLEManager delivers both verified match callbacks on DispatchQueue.main.
         let handled = MainActor.assumeIsolated {
             guard UnlockDiagnostics.shared.active else { return false }
             lastAuthFlowAt = Date()
-            UnlockDiagnostics.shared.match(self)
+            if UnlockDiagnostics.shared.match(self), Self.isScreenLocked() {
+                self.unlockScreen()
+            }
             return true
         }
         if handled { return }
@@ -467,15 +465,48 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Screen Unlock
 
-    private func unlockScreen() {
+    private struct UnlockAttempt {
         let t0 = CFAbsoluteTimeGetCurrent()
+        #if UNLOCK_DIAGNOSTICS
+        let generation = MainActor.assumeIsolated { UnlockDiagnostics.shared.generation }
+
+        func checkpoint(_ event: String) -> Bool {
+            MainActor.assumeIsolated { UnlockDiagnostics.shared.checkpoint(generation, event) }
+        }
+        #endif
+    }
+
+    private func checkUnlockAccess() -> Bool {
+        let access = UnlockAccess.current
+        guard let reason = access.blocker else { return true }
+        Task { @MainActor in
+            LogManager.shared.log("Screen unlock skipped: \(reason) (AX=\(access.ax) post=\(access.post))")
+        }
+        if !access.ax {
+            sendPermissionNotification()
+        } else {
+            SystemNotifier.post(subtitle: "permission.screen.unlock".localized,
+                                body: "permission.screen.unlock.postUnavailable".localized,
+                                identifier: "immurok.unlock.postUnavailable", action: .openPermissionsTab)
+        }
+        return false
+    }
+
+    private func unlockScreen() {
+        let attempt = UnlockAttempt()
+        let t0 = attempt.t0
         // 用户关闭"屏幕解锁"后不再解锁——密码可能因 Passwords 填充仍留在
         // Keychain，不能只靠密码存在与否判断。
         guard UserDefaults.standard.bool(forKey: "immurok.screenUnlockEnabled") else {
+            #if UNLOCK_DIAGNOSTICS
+            _ = attempt.checkpoint("unlock disabled")
+            #endif
             NSLog("Screen unlock disabled, ignoring fingerprint")
             Task { @MainActor in LogManager.shared.log("Unlock skipped: feature disabled") }
             return
         }
+        // Check before any Keychain read, suspension recovery or audible cue.
+        guard checkUnlockAccess() else { return }
         // 连续两轮密码都没解开且本地验密失败 → 存储的密码过期了。继续盲打
         // 只会喂给 loginwindow 更多错误尝试（递增延迟惩罚），停手等用户换密码。
         // 自愈：挂起期间限频重验存储密码（覆盖 OD 瞬时故障误挂起、用户把系统
@@ -495,13 +526,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             UserDefaults.standard.removeObject(forKey: "immurok.autoUnlockSuspended")
             Task { @MainActor in LogManager.shared.log("Stored password re-verified OK → auto unlock resumed") }
         }
-        guard AXIsProcessTrusted() else {
-            NSLog("No accessibility permission, cannot unlock")
-            sendPermissionNotification()
-            return
-        }
-
         guard let password = ImmurokSecurity.shared.loadPassword() else {
+            #if UNLOCK_DIAGNOSTICS
+            _ = attempt.checkpoint("password unavailable")
+            #endif
             NSLog("No password in Keychain")
             return
         }
@@ -512,7 +540,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // 屏幕已亮，没亮就主动声明用户活动并等待，超时放弃且不计失败。
         ensureDisplayAwake(timeout: 8.0, t0: t0) { [weak self] awake in
             guard awake, let self = self else { return }
-            self.typeUnlockPassword(password, t0: t0)
+            self.typeUnlockPassword(password, attempt: attempt)
         }
     }
 
@@ -576,7 +604,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 屏幕已亮后的解锁主流程：提示音 → 等锁屏窗口 → 输入密码。
-    private func typeUnlockPassword(_ password: String, t0: CFAbsoluteTime) {
+    private func typeUnlockPassword(_ password: String, attempt: UnlockAttempt) {
+        let t0 = attempt.t0
+        #if UNLOCK_DIAGNOSTICS
+        guard attempt.checkpoint("display awake") else { return }
+        #endif
         // Audible cue: typing the password + window animation can take ~2s
         // and the screen often goes black mid-flow. Configurable via
         // Features tab; empty string = silent. 放在所有 guard 与亮屏确认之后——
@@ -607,7 +639,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // detection, the password would land in the wrong window.
             // 别的 App 在锁屏期间占着前台时，先尝试把锁屏进程置前；置前后仍要
             // 通过 isLoginWindowFrontmost 校验才输密码，校验不过照旧放弃。
-            self.ensureLoginWindowFrontmost(timeout: 1.0, t0: t0) { [weak self] front in
+            #if UNLOCK_DIAGNOSTICS
+            guard attempt.checkpoint("lock window visible") else { return }
+            #endif
+            self.ensureLoginWindowFrontmost(timeout: 1.0, flow: attempt) { [weak self] front in
+                #if UNLOCK_DIAGNOSTICS
+                guard attempt.checkpoint("loginwindow front=\(front)") else { return }
+                #endif
                 guard front, let self = self else {
                     Task { @MainActor in LogManager.shared.log("Aborting unlock: loginwindow not frontmost") }
                     return
@@ -616,7 +654,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // AX API cannot detect it (not exposed as AXSecureTextField), so type immediately —
                 // UNLESS Apple Watch unlock is mid-authentication, in which case typing the password
                 // collides with the watch flow and errors. Gate on that (bug: watch prompt + immurok).
-                self.typePasswordAvoidingWatch(password, t0: t0,
+                self.typePasswordAvoidingWatch(password, attempt: attempt,
                                                deadline: CFAbsoluteTimeGetCurrent() + 8.0)
             }
         }
@@ -646,8 +684,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 确认锁屏进程在前台；不在则主动把它置前（NSRunningApplication.activate
     /// + AX frontmost 双路），轮询到生效或超时。只负责置前，不放宽校验。
-    private func ensureLoginWindowFrontmost(timeout: TimeInterval, t0: CFAbsoluteTime,
+    private func ensureLoginWindowFrontmost(timeout: TimeInterval, flow: UnlockAttempt,
                                             completion: @escaping (Bool) -> Void) {
+        let t0 = flow.t0
         if isLoginWindowFrontmost() {
             completion(true)
             return
@@ -672,6 +711,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         func poll() {
+            #if UNLOCK_DIAGNOSTICS
+            guard flow.checkpoint("checking foreground") else { return }
+            #endif
             if isLoginWindowFrontmost() {
                 let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
                 Task { @MainActor in LogManager.shared.log("loginwindow brought to front +\(ms)ms") }
@@ -684,6 +726,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 completion(false)
                 return
             }
+            #if UNLOCK_DIAGNOSTICS
+            guard flow.checkpoint("requesting lock window activation") else { return }
+            #endif
             attempt()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll() }
         }
@@ -695,7 +740,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// - 手表认证进行中：轮询等待其结束（bounded by deadline），期间不抢输密码；
     /// - 期间屏幕已解锁（手表成功）：放弃，不输；
     /// - 手表认证散去且仍锁着：输入密码，沿用原 +2s 校验/重试。
-    private func typePasswordAvoidingWatch(_ password: String, t0: CFAbsoluteTime, deadline: CFAbsoluteTime) {
+    private func typePasswordAvoidingWatch(_ password: String, attempt: UnlockAttempt, deadline: CFAbsoluteTime) {
+        let t0 = attempt.t0
+        #if UNLOCK_DIAGNOSTICS
+        guard attempt.checkpoint("checking input readiness") else { return }
+        #endif
         // 已解锁（手表或其它途径）→ 无需输入
         guard isScreensaverWindowVisible() else {
             let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
@@ -708,9 +757,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // 手表认证弹窗活跃 → 让它先走完，稍后重查（不抢输密码）
         if isAppleWatchAuthInProgress(), CFAbsoluteTimeGetCurrent() < deadline {
+            #if UNLOCK_DIAGNOSTICS
+            guard attempt.checkpoint("waiting for Apple Watch") else { return }
+            #endif
             Task { @MainActor in LogManager.shared.log("Apple Watch auth in progress — holding password entry") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.typePasswordAvoidingWatch(password, t0: t0, deadline: deadline)
+                self?.typePasswordAvoidingWatch(password, attempt: attempt, deadline: deadline)
             }
             return
         }
@@ -721,17 +773,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in LogManager.shared.log("Aborting unlock: modifier keys held past deadline") }
                 return
             }
+            #if UNLOCK_DIAGNOSTICS
+            guard attempt.checkpoint("waiting for modifiers") else { return }
+            #endif
             Task { @MainActor in LogManager.shared.log("Modifier keys held (screenshot?) — holding password entry") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.typePasswordAvoidingWatch(password, t0: t0, deadline: deadline)
+                self?.typePasswordAvoidingWatch(password, attempt: attempt, deadline: deadline)
             }
             return
         }
         #if UNLOCK_DIAGNOSTICS
-        guard !MainActor.assumeIsolated({ UnlockDiagnostics.shared.active }) else { return }
+        let baseline = MainActor.assumeIsolated { UnlockDiagnostics.shared.active }
+        guard MainActor.assumeIsolated({
+            UnlockDiagnostics.shared.allowBaseline(attempt.generation,
+                conflict: baseline ? self.diagnosticConflict() : nil)
+        }), !baseline || !password.isEmpty else { return }
         #endif
+        // Wake, focus and Watch waits may outlive a permission or lock change.
+        guard checkUnlockAccess(), Self.isScreenLocked(), lastScreenUnlockedAt < t0,
+              isLoginWindowFrontmost() else { return }
         let typedAt = CFAbsoluteTimeGetCurrent()
         fakeKeyStrokes(password)
+        #if UNLOCK_DIAGNOSTICS
+        if baseline {
+            MainActor.assumeIsolated { UnlockDiagnostics.shared.dispatched("regular global password + standard Return") }
+            return  // No second password or failure accounting in a diagnostic round.
+        }
+        #endif
         let ms2 = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
         Task { @MainActor in LogManager.shared.log("Password keystrokes attempted +\(ms2)ms") }
 
@@ -739,6 +807,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // which updates slower). If loginwindow is gone, unlock succeeded.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self = self else { return }
+            #if UNLOCK_DIAGNOSTICS
+            guard attempt.checkpoint("retry check") else { return }
+            #endif
             if self.isScreensaverWindowVisible() {
                 // 锁屏窗口还在，但输入后已收到过解锁通知 = 解开后用户又锁上了。
                 // 这时重试会把用户刚锁的屏幕解开，还会误记一轮失败。
@@ -759,6 +830,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     Task { @MainActor in LogManager.shared.log("Retry skipped: modifier keys held") }
                     return
                 }
+                guard self.checkUnlockAccess(), Self.isScreenLocked(),
+                      self.isLoginWindowFrontmost() else { return }
                 Task { @MainActor in LogManager.shared.log("Still locked, retrying") }
                 #if UNLOCK_DIAGNOSTICS
                 guard !UnlockDiagnostics.shared.active else { return }
@@ -768,6 +841,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // 用户永远不会知道是「存储的密码不对」，必须计数并出声。
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                     guard let self = self else { return }
+                    #if UNLOCK_DIAGNOSTICS
+                    guard attempt.checkpoint("retry result") else { return }
+                    #endif
                     if self.isScreensaverWindowVisible() {
                         if self.lastScreenUnlockedAt >= typedAt {
                             self.consecutiveUnlockFailures = 0
@@ -1200,20 +1276,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Keyboard Simulation
 
     #if UNLOCK_DIAGNOSTICS
+    @MainActor
+    private func diagnosticConflict() -> String? {
+        if hasPhysicalModifiersDown() { return "modifier held" }
+        if isDisplayAsleep() { return "display asleep" }
+        if isAppleWatchAuthInProgress() { return "watch prompt active" }
+        if Self.deviceBusyForUnlock { return "another device operation took priority" }
+        return nil
+    }
+
     // Marker trials never load the password. Verification is a single, PID-bound
     // submission with fresh focus checks, independent of the normal retry loop.
     @MainActor
-    func postDiagnosticEvent(_ strategy: UnlockTrial, pid: pid_t, verify: Bool) -> String? {
+    func postDiagnosticEvent(_ strategy: UnlockTrial, pid: pid_t, trial: UnlockTrial) -> String? {
+        let verify = trial == .verify
         let started = ProcessInfo.processInfo.systemUptime
         @MainActor func rejection() -> String? {
             guard UnlockDiagnostics.shared.active, UnlockDiagnostics.shared.phase == .locked,
                   BLEManager.shared.isDeviceVerified, LockProbe.locked == true else { return "session changed" }
-            if hasPhysicalModifiersDown() { return "modifier held" }
-            if isDisplayAsleep() { return "display asleep" }
-            if isAppleWatchAuthInProgress() { return "watch prompt active" }
-            if pamSocketServer?.hasPendingRequest() == true { return "pending PAM request" }
+            if let conflict = diagnosticConflict() { return conflict }
             let probe = LockProbe()
-            if let reason = probe.rejection(password: verify, activate: strategy.activate) { return reason }
+            if let reason = probe.rejection(trial: trial, activate: strategy.activate) { return reason }
             guard probe.front?.processIdentifier == pid else { return "target changed" }
             return ProcessInfo.processInfo.systemUptime - started < 1.5 ? nil : "event deadline passed"
         }
@@ -1229,8 +1312,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 var letter: UniChar = 97
                 down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &letter)
             }
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            if trial.isDirected {
+                down.postToPid(pid)
+                up.postToPid(pid)
+            } else {
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
             return nil
         }
         guard strategy != .D, UserDefaults.standard.bool(forKey: "immurok.screenUnlockEnabled"),
@@ -1291,8 +1379,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Return key
-        CGEvent(keyboardEventSource: src, virtualKey: 0x34, keyDown: true)?.post(tap: .cghidEventTap)
-        CGEvent(keyboardEventSource: src, virtualKey: 0x34, keyDown: false)?.post(tap: .cghidEventTap)
+        CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Return), keyDown: true)?.post(tap: .cghidEventTap)
+        CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Return), keyDown: false)?.post(tap: .cghidEventTap)
     }
 
     private func sendEnterKey() {

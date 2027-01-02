@@ -1,3 +1,4 @@
+import ApprovalKit
 /*
  * PAMSocketServer.swift - Unix socket server for PAM module communication
  *
@@ -10,30 +11,13 @@
 import Foundation
 import AuthInjectionKit
 
-/// Whether the overlay's Reject button was clicked. Timeout is folded into
-/// reject by the server response logic — the user-visible behavior matches.
-enum UserAuthIntent {
-    case none
-    case reject
-    /// The terminal client went away mid-wait (Ctrl+C). Not a rejection —
-    /// there is nobody left to answer, so we just drop the device gate.
-    case cancel
-    /// GUI auth dialog only: the user closed the prompt to type a password
-    /// instead. Drops the device gate and answers DENY so the stack falls
-    /// through to the password check. Never REJECT (that kills the host).
-    case usePassword
-}
-
 class PAMSocketServer {
     private let socketPath: String
     private var serverSocket: Int32 = -1
     private var isRunning = false
     private let bleManager: BLEManager
 
-    // For proactive fingerprint approval
-    private var pendingRequestSemaphore: DispatchSemaphore?
-    private var pendingRequestApproved = false
-    private let pendingLock = NSLock()
+    private let requestSlots = DispatchSemaphore(value: 16)
 
     // Pre-authorization: auto-approve PAM requests within a time window
     private var preAuthExpiry: Date?
@@ -63,23 +47,7 @@ class PAMSocketServer {
 
     init(bleManager: BLEManager) {
         self.bleManager = bleManager
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        socketPath = "\(home)/.immurok/pam.sock"
-    }
-
-    func hasPendingRequest() -> Bool {
-        pendingLock.lock()
-        defer { pendingLock.unlock() }
-        return pendingRequestSemaphore != nil
-    }
-
-    func approvePendingRequest() {
-        pendingLock.lock()
-        defer { pendingLock.unlock() }
-        if let sem = pendingRequestSemaphore {
-            pendingRequestApproved = true
-            sem.signal()
-        }
+        socketPath = LocalSocket.path("pam.sock")
     }
 
     // MARK: - Pre-Authorization
@@ -199,6 +167,7 @@ class PAMSocketServer {
     }
 
     func start() throws {
+        var addr = try LocalSocket.address(socketPath)
         // Ensure ~/.immurok/ directory exists
         let dir = (socketPath as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -213,14 +182,6 @@ class PAMSocketServer {
         }
 
         // Bind to socket path
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        socketPath.withCString { ptr in
-            withUnsafeMutablePointer(to: &addr.sun_path) { pathPtr in
-                _ = strcpy(pathPtr.withMemoryRebound(to: CChar.self, capacity: 104) { $0 }, ptr)
-            }
-        }
-
         let bindResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
                 bind(serverSocket, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -269,6 +230,7 @@ class PAMSocketServer {
             }
 
             // Handle each client in its own thread
+            AuthCallerClassifier.rememberPeer(of: clientSocket)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.handleClient(clientSocket)
             }
@@ -276,7 +238,10 @@ class PAMSocketServer {
     }
 
     private func handleClient(_ clientSocket: Int32) {
-        defer { close(clientSocket) }
+        defer {
+            AuthCallerClassifier.forgetPeer(of: clientSocket)
+            close(clientSocket)
+        }
 
         // Verify peer identity: only allow root (UID 0) or current user
         var euid: uid_t = 0
@@ -291,12 +256,18 @@ class PAMSocketServer {
             return
         }
 
+        guard requestSlots.wait(timeout: .now()) == .success else { return }
+        defer { requestSlots.signal() }
+        _ = fcntl(clientSocket, F_SETNOSIGPIPE, 1)
         // Set receive timeout (5 seconds)
         var tv = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        // Read request
-        var buffer = [CChar](repeating: 0, count: 256)
+        // Read request. The first read stays at 256 bytes as before (OTA sends
+        // binary data right after its header line, which must not be consumed
+        // here). AGENT_APPROVE2 carries the full command and its inputs,
+        // which the user approves, so keep reading until the CLI's NUL terminator.
+        var buffer = [UInt8](repeating: 0, count: 256)
         let n = recv(clientSocket, &buffer, buffer.count - 1, 0)
 
         guard n > 0 else {
@@ -304,8 +275,25 @@ class PAMSocketServer {
             return
         }
 
-        let request = String(cString: buffer)
-        NSLog("PAMSocketServer: Received: %@", request)
+        var data = Array(buffer[0..<n])
+        if data == [65] {
+            var next: UInt8 = 0
+            guard recv(clientSocket, &next, 1, 0) == 1 else { return }
+            data.append(next)
+        }
+        if data.starts(with: Array("AG".utf8)) {
+            guard let bytes = try? LocalSocket.prefix(clientSocket, initial: data,
+                choices: ["AGENT_APPROVE:", "AGENT_APPROVE2:"]) else { return }
+            if bytes.starts(with: "AGENT_APPROVE:".utf8) {
+                sendResponse(clientSocket, response: "ERROR: upgrade imk CLI to match immurok.app")
+                return
+            }
+            handleAgentApprove(clientSocket, initial: bytes)
+            return
+        }
+        if let nul = data.firstIndex(of: 0) { data.removeSubrange(nul...) }
+        let request = String(decoding: data, as: UTF8.self)
+
 
         // Parse request
         let parts = request.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
@@ -330,14 +318,8 @@ class PAMSocketServer {
             return
         case "AUTH":
             break  // Continue to auth handling below
-        case "AGENT_APPROVE":
-            // Body is everything after the first colon — the command may
-            // legitimately contain ':', so we re-join the split parts.
-            let cmdString = parts.dropFirst().joined(separator: ":")
-            handleAgentApprove(clientSocket, command: cmdString)
-            return
         default:
-            NSLog("PAMSocketServer: Unknown command: %@", command)
+            NSLog("PAMSocketServer: Unknown command")
             sendResponse(clientSocket, response: "ERROR")
             return
         }
@@ -349,33 +331,13 @@ class PAMSocketServer {
         }
         let user = String(parts[1])
         let service = String(parts[2])
+        guard isServiceEnabled(service) else { sendResponse(clientSocket, response: "SKIP"); return }
         func approvedResponse() -> String {
             onAuthSuccess?()
             return "OK:" + ImmurokSecurity.pamMac(key: key, nonce: nonce, user: user, service: service)
         }
 
-        NSLog("PAMSocketServer: Auth request for user=%@, service=%@", user, service)
-
-        // Check pre-authorization first (user already verified fingerprint).
-        // This intentionally runs BEFORE the enabled-toggle check: pre-auth
-        // only exists because the user explicitly approved via AGENT_APPROVE
-        // (imk run --agent) seconds ago, so it must work even when passive
-        // sudo gating is switched off — otherwise the imk agent flow would
-        // dead-end at a password prompt.
-        if consumePreAuthorization(service: service) {
-            NSLog("PAMSocketServer: Auth approved via pre-authorization for %@", user)
-            sendResponse(clientSocket, response: approvedResponse())
-            return
-        }
-
-        // Check if this service is enabled in app settings. SKIP (not DENY)
-        // keeps the PAM module silent — no "✗ Denied" flash on the terminal,
-        // sudo falls straight through to the password prompt.
-        if !isServiceEnabled(service) {
-            NSLog("PAMSocketServer: Service '%@' is disabled, skipping silently", service)
-            sendResponse(clientSocket, response: "SKIP")
-            return
-        }
+        NSLog("PAMSocketServer: Received AUTH request")
 
         // Serialize gated device flows: only one BLE-backed AUTH at a time,
         // and none while a keystore maintenance operation (batch delete /
@@ -396,212 +358,40 @@ class PAMSocketServer {
             sendResponse(clientSocket, response: "DENY")
             return
         }
-        guard bleManager.isDeviceVerified else {
-            NSLog("PAMSocketServer: BLE device not verified, denying")
+        guard bleManager.readiness.wait() != nil else {
+            NSLog("PAMSocketServer: BLE authentication unavailable")
             sendResponse(clientSocket, response: "DENY")
             return
         }
 
-        // Set up pending request for proactive fingerprint approval
-        let semaphore = DispatchSemaphore(value: 0)
-        pendingLock.lock()
-        pendingRequestSemaphore = semaphore
-        pendingRequestApproved = false
-        pendingLock.unlock()
-
-        // Classify the originator. We only show the on-screen overlay when the
-        // request comes from an AI agent (`imk run --agent ...` marker, or a
-        // known agent binary in the parent chain). Manual sudo / ssh from a
-        // terminal already implies the user knows what they initiated; an
-        // extra HUD would just be noise.
-        let caller = AuthCallerClassifier.classify(socketFD: clientSocket)
-        let showOverlay: Bool
-        let isAgent: Bool
-        let agentCommand: String?
-        switch caller {
-        case .agent(let cmd):
-            showOverlay = true
-            isAgent = true
-            agentCommand = cmd
-            NSLog("PAMSocketServer: Auth originated from AI agent — showing overlay (cmd=%@)",
-                  cmd ?? "<unknown>")
-            Task { @MainActor in
-                LogManager.shared.log("PAM AUTH \(service): overlay shown (caller=agent, marker=\(cmd != nil ? "yes" : "no"))")
-            }
-        case .manual:
-            isAgent = false
-            agentCommand = nil
-            // A system authorization dialog gives no hint that it is waiting
-            // on the fingerprint sensor: the user clicks the confirm button
-            // and nothing visibly happens for up to 30 s. Show a prompt for
-            // it. A terminal sudo already prints its own "verify your
-            // fingerprint" spinner, so that one stays quiet.
-            showOverlay = (service == "authorization")
-            NSLog("PAMSocketServer: Auth originated from manual user action — overlay %@",
-                  showOverlay ? "shown (system dialog)" : "suppressed")
-            // NSLog from this app reaches neither immurok.log nor the unified
-            // log, so without this line "LED blinks but no window" is
-            // undiagnosable after the fact.
-            Task { @MainActor in
-                LogManager.shared.log(showOverlay
-                    ? "PAM AUTH \(service): overlay shown (caller=manual, system dialog prompt)"
-                    : "PAM AUTH \(service): overlay suppressed (caller=manual — no imk marker / unknown agent binary in parent chain)")
-            }
-        }
-
-        // User-action intent — captured by overlay button callbacks, read
-        // after BLE wait returns. Wrapped so closures can mutate. Memory
-        // ordering is provided by the semaphore signal that follows
-        // cancelUnlock().
-        final class IntentBox { var value: UserAuthIntent = .none }
-        let intent = IntentBox()
-
-        if showOverlay {
-            DispatchQueue.main.async { [weak self] in
-                AuthRequestOverlay.shared.show(
-                    user: user,
-                    service: service,
-                    command: agentCommand,
-                    kind: isAgent ? .commandRun : .systemDialog,
-                    timeout: 30.0,
-                    onReject: { [weak self] in
-                        if isAgent {
-                            NSLog("PAMSocketServer: Auth REJECTED by user — will kill sudo")
-                            intent.value = .reject
-                        } else {
-                            // Closing the prompt on a system dialog means
-                            // "I'll type my password", not "abort".
-                            NSLog("PAMSocketServer: Prompt closed by user — falling back to password")
-                            intent.value = .usePassword
-                            AuthRequestOverlay.shared.hideNow()
-                        }
-                        self?.bleManager.cancelUnlock()
-                    }
-                )
-            }
-        }
-
-        // Hook fingerprint failure to send RETRY to PAM module + update overlay
-        let previousAttemptFailed = bleManager.onFingerprintAttemptFailed
-        bleManager.onFingerprintAttemptFailed = { [weak self] remaining in
-            self?.sendResponse(clientSocket, response: "RETRY:\(remaining)")
-            if showOverlay {
-                DispatchQueue.main.async {
-                    AuthRequestOverlay.shared.reportRetry(remaining: remaining)
-                }
-            }
-        }
-
-        // Ctrl+C in the terminal: the PAM module closes its socket and returns
-        // so sudo can fall through to the password prompt. Without this the
-        // App stayed parked on the semaphore below and the device kept
-        // blinking for the rest of the 30 s gate. Cancelling drops the gate
-        // (GATE_CANCEL) as soon as the peer is gone.
-        let disconnectWatcher = ClientDisconnectWatcher.start(socket: clientSocket) { [weak self] in
-            NSLog("PAMSocketServer: PAM client gone (Ctrl+C) — cancelling fingerprint gate")
-            intent.value = .cancel
-            if showOverlay {
-                DispatchQueue.main.async { AuthRequestOverlay.shared.dismiss(status: .denied) }
-            }
-            self?.bleManager.cancelUnlock()
-        }
-        defer { disconnectWatcher.stop() }
-
-        // Request unlock from device (wait for fingerprint)
-        var authResult = false
-        var isTimeout = false
-        let startTime = Date()
-
-        bleManager.requestUnlock(timeout: 30.0) { [weak self] success in
-            self?.pendingLock.lock()
-            if self?.pendingRequestApproved == true {
-                // Already approved by proactive fingerprint match
-                authResult = true
-            } else {
-                authResult = success
-                // Fingerprint mismatch responds in <3s; timeout takes ~30s
-                if !success {
-                    isTimeout = Date().timeIntervalSince(startTime) >= 25.0
-                }
-            }
-            self?.pendingRequestSemaphore = nil
-            self?.pendingLock.unlock()
-            semaphore.signal()
-        }
-
-        // Wait for result (with timeout)
-        let waitResult = semaphore.wait(timeout: .now() + 35)
-        bleManager.onFingerprintAttemptFailed = previousAttemptFailed
-
-        pendingLock.lock()
-        pendingRequestSemaphore = nil
-        let approved = pendingRequestApproved
-        pendingRequestApproved = false
-        pendingLock.unlock()
-
-        if waitResult == .timedOut && !approved {
-            NSLog("PAMSocketServer: Auth timeout waiting for device")
-            if showOverlay {
-                DispatchQueue.main.async { AuthRequestOverlay.shared.dismiss(status: .timedOut) }
-            }
-            sendResponse(clientSocket, response: "TIMEOUT")
+        let sudo = ApprovalCooldown.shared.sudo(socket: clientSocket, service: service, user: user)
+        if sudo.allowed || (service == "authorization" && consumePreAuthorization(service: service)) {
+            sendResponse(clientSocket, response: approvedResponse())
             return
         }
-
-        // Check if approved by proactive fingerprint
-        if approved {
-            authResult = true
+        let isSudo = ["sudo", "sudo_local"].contains(service)
+        guard let peer = ProcessIdentity(peerOf: clientSocket) else {
+            sendResponse(clientSocket, response: "DENY")
+            return
         }
-
-        let response: String
-        if authResult {
-            response = approvedResponse()
-        } else if intent.value == .cancel {
-            // Client hit Ctrl+C — the socket is already closed, so this is
-            // only for the log. Never REJECT here: that code path kills the
-            // caller, and the user asked to fall back to a password, not to
-            // abort the command.
-            response = "DENY"
-        } else if intent.value == .usePassword {
-            // System dialog prompt closed — check the typed password instead.
-            response = "DENY"
-        } else if intent.value == .reject || (isTimeout && isAgent) {
-            // User clicked Reject OR didn't act in time on an agent request —
-            // both kill sudo. Treating timeout as reject matches user
-            // expectation: "I walked away, I don't want this agent's command
-            // to run".
-            //
-            // Only for agent callers. REJECT makes the PAM module SIGTERM its
-            // host process; for a manual request that host may be the system
-            // authorization process behind a GUI dialog, and killing it would
-            // abort the dialog instead of falling back to the typed password.
-            // Manual timeouts take the DENY branch below.
-            response = "REJECT"
+        let cmd = isSudo ? AuthCallerClassifier.commandLine(socketFD: clientSocket) ?? "sudo (?)" : nil
+        let previous = bleManager.onFingerprintAttemptFailed
+        bleManager.onFingerprintAttemptFailed = { [weak self] remaining in
+            self?.sendResponse(clientSocket, response: "RETRY:\(remaining)")
+            DispatchQueue.main.async { AuthRequestOverlay.shared.reportRetry(remaining: remaining) }
+        }
+        defer { bleManager.onFingerprintAttemptFailed = previous }
+        let decision = prompt(clientSocket, owner: activityToken, user: user, service: service, command: cmd,
+                              kind: isSudo ? .commandRun : .systemDialog, task: sudo.task)
+        guard peer.matches(ProcessIdentity(peerOf: clientSocket)) else {
+            sendResponse(clientSocket, response: "DENY")
+            return
+        }
+        if decision.accepted {
+            sendResponse(clientSocket, response: approvedResponse())
         } else {
-            // Fingerprint mismatch exhausted retries / device error / other
-            // failure — fall through to password (sudo's normal fallback).
-            response = "DENY"
+            sendResponse(clientSocket, response: sudo.task != nil && decision.rejected ? "REJECT" : "DENY")
         }
-
-        if showOverlay {
-            DispatchQueue.main.async {
-                let status: AuthRequestState.Status
-                switch response {
-                case let r where r.hasPrefix("OK"): status = .approved
-                case "TIMEOUT":         status = .timedOut
-                // Manual timeouts answer DENY (password fallback) but the
-                // prompt should still say what happened.
-                default:                status = isTimeout ? .timedOut : .denied
-                }
-                // usePassword already hid the panel; don't flash "denied".
-                if intent.value != .usePassword {
-                    AuthRequestOverlay.shared.dismiss(status: status)
-                }
-            }
-        }
-
-        NSLog("PAMSocketServer: Auth result for %@: %@", user, response.hasPrefix("OK") ? "OK(mac=\(response.count > 2))" : response)
-        sendResponse(clientSocket, response: response)
     }
 
     /// 解析 32 位十六进制 nonce；格式不对视为没有 nonce。
@@ -625,118 +415,105 @@ class PAMSocketServer {
 
     // MARK: - Agent Approval Command
 
-    /// `imk run --agent` calls this BEFORE launching the wrapped command. We
-    /// surface the overlay with the command string, wait for fingerprint
-    /// match (or close-button reject / timeout), then arm a 10-second sudo
-    /// pre-auth window. Required because firmware's CMD_AUTH_REQUEST (used
-    /// by sudo PAM) unconditionally re-enters the FP gate even when
-    /// FP_CAT_AUTH cooldown is active — without this software window,
-    /// every wrapped sudo would prompt for a second touch right after the
-    /// AGENT_APPROVE overlay completes. 10s is tight enough that
-    /// `sudo -k` outside the launch burst restores fresh-fingerprint
-    /// behavior.
-    private func handleAgentApprove(_ clientSocket: Int32, command: String) {
-        NSLog("PAMSocketServer: AGENT_APPROVE for command: %@", command)
-
-        // 带上原因：imk 靠它告诉用户是没连上，还是连上了但校验没过。
-        let notReady: String? = !bleManager.deviceState.isConnected ? "NOT_CONNECTED"
-            : !bleManager.isDeviceVerified ? "NOT_VERIFIED" : nil
-        if let notReady {
-            NSLog("PAMSocketServer: AGENT_APPROVE rejected — %@", notReady)
-            Task { @MainActor in LogManager.shared.log("AGENT_APPROVE: ERROR:\(notReady)") }
-            sendResponse(clientSocket, response: "ERROR:\(notReady)")
-            return
+    private func prompt(_ fd: Int32, owner: DeviceActivityCoordinator.Token, user: String, service: String, command: String?,
+                        inputs: [AgentApprovalBody.Input] = [], kind: AuthRequestKind,
+                        ssh: Bool = false, task: UUID? = nil)
+        -> (accepted: Bool, rejected: Bool, key: Data?, outcome: AuthorizationResult) {
+        guard !Thread.isMainThread else { return (false, false, nil, .unavailable) }
+        let touch = OwnTouch(owner: owner, needed: true, task: task)
+        let watcher = ClientDisconnectWatcher.start(socket: fd) { touch.cancelGate() }
+        var rejected = false
+        var key: Data?
+        let approved = touch.obtain {
+            DispatchQueue.main.sync {
+                let keys = ssh ? SSHKeyCache.shared.entries : []
+                key = keys.count == 1 ? keys[0].publicKeyBlob : nil
+                AuthRequestOverlay.shared.show(user: user, service: service, command: command,
+                    inputs: inputs, sshKeys: keys.map(\.name), chooseKey: {
+                        key = keys.indices.contains($0) ? keys[$0].publicKeyBlob : nil
+                    },
+                    kind: kind, timeout: 25, onReject: {
+                        rejected = true
+                        if kind == .systemDialog { AuthRequestOverlay.shared.hideNow() }
+                        touch.cancelGate()
+                    })
+            }
         }
-
-        // Same exclusive slot as AUTH: never two auths concurrently, and
-        // never an agent approval while keystore maintenance owns the device.
-        guard let activityToken = DeviceActivityCoordinator.shared.tryBegin(.auth) else {
-            let blocker = DeviceActivityCoordinator.shared.currentActivity?.rawValue ?? "?"
-            Task { @MainActor in LogManager.shared.log("AGENT_APPROVE: BUSY (\(blocker) in flight)") }
-            sendResponse(clientSocket, response: "BUSY")
-            return
+        watcher.stop()
+        return DispatchQueue.main.sync {
+            let accepted = approved && touch.active && !rejected && ApprovalWire.idle(fd)
+            if !(kind == .systemDialog && rejected) {
+                AuthRequestOverlay.shared.dismiss(status: accepted ? .approved : (touch.result == .timedOut ? .timedOut : .denied))
+            }
+            return (accepted, rejected, key, rejected ? .cancelled : touch.result)
         }
-        Task { @MainActor in LogManager.shared.log("AGENT_APPROVE: overlay shown") }
-        defer { DeviceActivityCoordinator.shared.end(activityToken) }
+    }
 
-        final class IntentBox { var value: UserAuthIntent = .none }
-        let intent = IntentBox()
+    private func handleAgentApprove(_ fd: Int32, initial: [UInt8]) {
+        guard let token = try? verifyPeer(fd: fd, requirement: cliRequirement),
+              ProcessIdentity(peerOf: fd) != nil,
+              let data = try? ApprovalWire.receive(fd, initial: initial),
+              data.starts(with: ApprovalWire.prefix),
+              let body = try? JSONDecoder().decode(AgentApprovalBody.self, from: data.dropFirst(ApprovalWire.prefix.count)),
+              body.valid, ApprovalWire.idle(fd),
+              (try? verifyPeer(fd: fd, requirement: cliRequirement)) == token else { return }
 
-        // Heuristic: if the wrapped command is `imk get`, `imk run -- imk get`,
-        // or otherwise looks like a direct secret read, surface it with the
-        // secret-access overlay variant (key icon + amber accent + distinct
-        // copy) so the user notices it's a key access, not a benign command
-        // run. Anything else stays on the default command-run treatment.
-        let kind = AuthRequestOverlay.classify(command: command)
-
-        DispatchQueue.main.async { [weak self] in
-            AuthRequestOverlay.shared.show(
-                user: NSUserName(),
-                service: "agent",
-                command: command,
-                kind: kind,
-                timeout: 30.0,
-                onReject: { [weak self] in
-                    NSLog("PAMSocketServer: AGENT_APPROVE rejected by user")
-                    intent.value = .reject
-                    self?.bleManager.cancelUnlock()
-                }
-            )
+        func reply(_ result: String) {
+            try? ApprovalWire.sendBytes(Array("\(body.id.uuidString):\(result)".utf8) + [0], to: fd)
+            if !result.hasPrefix("OK") {
+                var end: UInt8 = 0
+                _ = recv(fd, &end, 1, 0)
+            }
         }
-
-        // Ctrl+C while the approval overlay is up: `imk run --agent` dies and
-        // its socket closes. Tear the overlay + device gate down immediately
-        // instead of leaving both hanging for the full 30 s.
-        let disconnectWatcher = ClientDisconnectWatcher.start(socket: clientSocket) { [weak self] in
-            NSLog("PAMSocketServer: AGENT_APPROVE client gone (Ctrl+C) — cancelling")
-            intent.value = .cancel
-            DispatchQueue.main.async { AuthRequestOverlay.shared.dismiss(status: .denied) }
-            self?.bleManager.cancelUnlock()
+        guard let activity = DeviceActivityCoordinator.shared.tryBegin(.auth) else { reply("BUSY"); return }
+        var released = false
+        defer { if !released { DeviceActivityCoordinator.shared.end(activity) } }
+        guard bleManager.deviceState.isConnected else { reply("NOT_CONNECTED"); return }
+        guard bleManager.readiness.wait() != nil else { reply("NOT_READY"); return }
+        let socket = body.agent ? SSHAgentServer.shared.configuredSocket() : nil
+        let usesImmurok = socket == SSHAgentServer.shared.socketPath
+        var inputs = [AgentApprovalBody.Input]()
+        if let socket, !usesImmurok {
+            inputs.append(.init(title: "SSH_AUTH_SOCK", content: socket))
         }
-        defer { disconnectWatcher.stop() }
-
-        // Wait for fingerprint result via BLE.
-        let semaphore = DispatchSemaphore(value: 0)
-        var bleResult = false
-        bleManager.requestUnlock(timeout: 30.0) { success in
-            bleResult = success
-            semaphore.signal()
+        if body.directSudo || body.allowSudo {
+            inputs.append(.init(title: "sudo", content: (body.directSudo ? "approval.direct" : "approval.tree").localized))
         }
-        let waitResult = semaphore.wait(timeout: .now() + 35)
-
-        let approved = (waitResult == .success)
-            && bleResult
-            && intent.value != .reject
-
-        let response: String
-        if approved {
-            response = "OK"
-            // 10s sudo pre-auth bridge: covers the latency between
-            // AGENT_APPROVE returning and the wrapped command's sudo
-            // hitting PAM. Firmware does NOT short-circuit
-            // CMD_AUTH_REQUEST on cooldown (only KEY_SIGN etc. ride
-            // FP_CAT_AUTH cooldown via the && check), so without
-            // this software window every wrapped sudo would
-            // re-prompt for fingerprint right after the overlay.
-            // 10s is tight enough that sudo -k outside the launch
-            // burst restores fresh-fingerprint behavior.
-            setPreAuthorization(
-                duration: 10,
-                services: ["sudo", "sudo_local", "auth-gui"]
-            )
-        } else {
-            response = "REJECT"
+        if !body.references.isEmpty {
+            let list = body.references.sorted { $0.key < $1.key }.map { "\($0.key) → \($0.value)" }
+            inputs.append(.init(title: "imk://", content: list.joined(separator: "\n")))
         }
-
-        DispatchQueue.main.async {
-            AuthRequestOverlay.shared.dismiss(
-                status: approved ? .approved : .denied
-            )
+        inputs.append(.init(title: "cwd", content: body.cwd))
+        for input in body.inputs {
+            if input.title == "stdin", ["pipe", "terminal"].contains(input.content) {
+                inputs.insert(.init(title: "stdin", content: ("approval." + input.content).localized), at: 0)
+            } else if input.title.hasPrefix("script ") {
+                inputs.append(.init(title: "approval.script".localized, content: String(input.title.dropFirst(7)) + "\n" + input.content))
+            } else if input.title.hasPrefix("env file ") {
+                inputs.append(.init(title: "approval.file".localized, content: String(input.title.dropFirst(9)) + "\n" +
+                    input.content.replacingOccurrences(of: "(hidden)", with: "approval.hidden".localized)))
+            } else { inputs.append(input) }
         }
+        let generation = ApprovalCooldown.shared.generation
+        let result = prompt(fd, owner: activity, user: NSUserName(), service: body.agent ? "agent" : "imk-cli",
+                            command: body.command, inputs: inputs,
+                            kind: body.references.isEmpty ? AuthRequestOverlay.classify(command: body.command) : .secretAccess,
+                            ssh: body.requestsSSH && usesImmurok)
+        let ok = result.accepted && ApprovalCooldown.shared.begin(socket: fd, token: token, body: body, key: result.key, generation: generation)
+        // Release before waking imk. Its first GET or PAM may arrive immediately.
+        DeviceActivityCoordinator.shared.end(activity)
+        released = true
+        if !ok {
+            switch result.outcome {
+            case .busy: reply("BUSY")
+            case .timedOut: reply("TIMEOUT")
+            case .unavailable, .approved, .needsConfirmation: reply("NOT_READY")
+            case .denied, .cancelled: reply("REJECT")
+            }
+        } else if usesImmurok { reply("OK:IMMUROK") }
+        else if let socket { reply("OK:EXTERNAL:" + socket) }
+        else { reply("OK") }
 
-        NSLog("PAMSocketServer: AGENT_APPROVE result: %@", response)
-        Task { @MainActor in LogManager.shared.log("AGENT_APPROVE: \(response)") }
-        sendResponse(clientSocket, response: response)
     }
 
     // MARK: - Status Command
@@ -776,7 +553,7 @@ class PAMSocketServer {
         case "STATUS":
             handleEnrollStatus(clientSocket)
         default:
-            NSLog("PAMSocketServer: Unknown FP subcommand: %@", subCommand)
+            NSLog("PAMSocketServer: Unknown FP subcommand")
             sendResponse(clientSocket, response: "ERROR:UNKNOWN_COMMAND")
         }
     }
@@ -792,22 +569,15 @@ class PAMSocketServer {
             return
         }
 
-        NSLog("PAMSocketServer: Starting enrollment for slot %d", slotId)
-
-        // Mark enrollment as active
-        startEnrollment()
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var success = false
-
-        bleManager.startEnrollment(slotId: slotId) { result in
-            success = result
-            semaphore.signal()
+        guard let owner = DeviceActivityCoordinator.shared.tryBegin(.enrollment) else {
+            sendResponse(clientSocket, response: "ERROR:BUSY")
+            return
         }
-
-        _ = semaphore.wait(timeout: .now() + 5)
-
-        if success {
+        startEnrollment()
+        let success = waitForFingerprintGate(clientSocket, owner: owner) { done in
+            bleManager.startEnrollment(slotId: slotId, owner: owner, completion: done)
+        }
+        if success == true {
             sendResponse(clientSocket, response: "OK:ENROLL_STARTED")
         } else {
             endEnrollment()
@@ -826,23 +596,31 @@ class PAMSocketServer {
             return
         }
 
-        NSLog("PAMSocketServer: Deleting fingerprint slot %d", slotId)
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var success = false
-
-        bleManager.deleteFingerprint(slotId: slotId) { result in
-            success = result
-            semaphore.signal()
+        guard let owner = DeviceActivityCoordinator.shared.tryBegin(.auth) else {
+            sendResponse(clientSocket, response: "ERROR:BUSY")
+            return
         }
-
-        _ = semaphore.wait(timeout: .now() + 5)
-
-        if success {
+        let success = waitForFingerprintGate(clientSocket, owner: owner) { done in
+            bleManager.deleteFingerprint(slotId: slotId, owner: owner) { result in
+                DeviceActivityCoordinator.shared.end(owner)
+                done(result)
+            }
+        }
+        if success == nil {
+            sendResponse(clientSocket, response: "ERROR:TIMEOUT")
+        } else if success == true {
             sendResponse(clientSocket, response: "OK:DELETED")
         } else {
             sendResponse(clientSocket, response: "ERROR:DELETE_FAILED")
         }
+    }
+
+    private func waitForFingerprintGate(_ socket: Int32, owner: DeviceActivityCoordinator.Token,
+                                        start: (@escaping (Bool) -> Void) -> Void) -> Bool? {
+        let cancel = { [bleManager] in bleManager.cancelGateAndRelease(owner: owner) }
+        let watcher = ClientDisconnectWatcher.start(socket: socket, onDisconnect: cancel)
+        defer { watcher.stop() }
+        return FingerprintGateWait.run(start: start, cancel: cancel)
     }
 
     private func handleList(_ clientSocket: Int32) {

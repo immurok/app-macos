@@ -77,15 +77,8 @@ log_step "Building universal binaries (arm64 + x86_64)"
 # Compile the release version into imk before building. It has no Info.plist to stamp later.
 "$PKG_DIR/sync-cli-version.sh" "$VERSION"
 # Keep native per-architecture output paths so lipo cannot pick up stale binaries.
-build_args=(-c release --build-system native)
-# Issue #13 diagnostic build only. Never enable experimental input for stable releases.
-if [[ "$VERSION" == "1.6.19-alpha.2" ]]; then
-    log_info "Testing and enabling lock screen diagnostics for $VERSION"
-    swift test --build-system native -Xswiftc -DUNLOCK_DIAGNOSTICS --filter UnlockPlanTests
-    build_args+=(-Xswiftc -DUNLOCK_DIAGNOSTICS)
-fi
-swift build "${build_args[@]}" --arch arm64
-swift build "${build_args[@]}" --arch x86_64
+swift build -c release --arch arm64 --build-system native
+swift build -c release --arch x86_64 --build-system native
 mkdir -p .build/universal/release
 lipo -create -output .build/universal/release/immurokApp \
     .build/arm64-apple-macosx/release/immurokApp \
@@ -180,11 +173,16 @@ log_info "Repair pkg signed + bundled into app Resources"
 log_step "Code signing (Developer ID Application, hardened runtime)"
 SIGN=(codesign --force --timestamp --options runtime --sign "$APP_IDENTITY")
 
-"${SIGN[@]}" .build/universal/release/imk
+"${SIGN[@]}" --identifier com.immurok.imk .build/universal/release/imk
+/bin/bash "$PKG_DIR/verify-approval-peer.sh" .build/universal/release/imk com.immurok.imk
 "${SIGN[@]}" pam/pam_immurok.so
 "${SIGN[@]}" --entitlements immurok.entitlements --deep "$BUNDLE"
 
-codesign --verify --strict --verbose=2 "$BUNDLE"
+/bin/bash "$PKG_DIR/verify-approval-peer.sh" "$BUNDLE" com.immurok.app
+if /usr/bin/grep -aFq 'OK:TEST_HOOKS' "$BUNDLE/Contents/MacOS/immurok"; then
+    log_error "Release binary contains test hooks"
+    exit 1
+fi
 log_info "Signatures verified"
 
 # ---------------------------------------------------------------------------

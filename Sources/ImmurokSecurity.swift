@@ -188,13 +188,10 @@ class ImmurokSecurity {
         saveToKeychain(service: keychainServiceVerifiedDevice, data: data)
     }
 
-    /// Check if a device UUID matches the previously verified device
-    func isVerifiedDevice(uuid: String) -> Bool {
+    var verifiedDeviceID: UUID? {
         guard let data = loadFromKeychain(service: keychainServiceVerifiedDevice),
-              let stored = String(data: data, encoding: .utf8) else {
-            return false
-        }
-        return stored == uuid
+              let stored = String(data: data, encoding: .utf8) else { return nil }
+        return UUID(uuidString: stored)
     }
 
     func clearVerifiedDevice() {

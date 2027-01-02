@@ -68,7 +68,7 @@ class QuickFillViewModel: ObservableObject {
     static let dividerHeight: CGFloat = 1
     static let listPadding: CGFloat = 8
 
-    private static let verifyDuration: TimeInterval = 30
+    private static let verifyDuration: TimeInterval = 25
 
     private var previousApp: NSRunningApplication?
     private var verifyTimer: Timer?
@@ -193,10 +193,7 @@ class QuickFillViewModel: ObservableObject {
             selectedIndex = 0
         }
 
-        if entry.category == .otp {
-            // OTP: single-step device-side TOTP (includes FP gate)
-            startOTPVerification(entry: entry)
-        } else if entry.needsFingerprint {
+        if entry.category == .otp || entry.needsFingerprint {
             startVerification(entry: entry)
         } else {
             Task { [weak self] in
@@ -213,43 +210,6 @@ class QuickFillViewModel: ObservableObject {
         }
     }
 
-    // MARK: - OTP Verification (single-step, device-side TOTP)
-
-    private func startOTPVerification(entry: QuickFillEntry) {
-        beginVerification(entry: entry)
-
-        Task { [weak self] in
-            let code: String? = await withCheckedContinuation { cont in
-                BLEManager.shared.requestOTP(idx: UInt8(entry.index)) { result in
-                    cont.resume(returning: result)
-                }
-            }
-
-            DispatchQueue.main.async {
-                guard let self = self, self.isVerifying else { return }
-                if code != nil {
-                    // Mark auth flow active BEFORE stopVerification clears
-                    // isVerifying, so the trailing 0x23 LOCK_REQUEST (sent
-                    // by firmware at 1s after touch — typically arrives
-                    // milliseconds after this OTP response) finds either
-                    // isVerifying=true or lastAuthFlowAt fresh.
-                    self.onAuthSuccess?()
-                }
-                self.stopVerification()
-                if let code = code {
-                    self.typeAndClose(code)
-                } else {
-                    // Device ended the gate (3 wrong fingers or its 25s timeout)
-                    // — it has already stopped. Just close the UI. Per-attempt
-                    // red flashes were shown via onFingerprintAttemptFailed.
-                    self.flashRedAndDismiss()
-                }
-            }
-        }
-    }
-
-    /// Shared verification setup for both OTP and fingerprint-gated reads:
-    /// state, the per-attempt red-flash handler, and the countdown timer.
     private func beginVerification(entry: QuickFillEntry) {
         isVerifying = true
         verifyProgress = 1.0
@@ -287,11 +247,12 @@ class QuickFillViewModel: ObservableObject {
     }
 
     private func attemptVerify(entry: QuickFillEntry) {
-        guard isVerifying, let start = verifyStartTime else { return }
+        guard isVerifying, let owner = activityToken, let start = verifyStartTime else { return }
         let remaining = Self.verifyDuration - Date().timeIntervalSince(start)
         guard remaining > 1 else { return }
 
-        Task { [weak self] in
+        Task { @MainActor [weak self] in
+            guard self?.activityToken == owner else { return }
             // A SINGLE requestUnlock spans all device-side attempts. The
             // firmware flashes 0x07 (shown as red via onFingerprintAttemptFailed)
             // for the first two wrong fingers while keeping its gate open, then
@@ -300,13 +261,13 @@ class QuickFillViewModel: ObservableObject {
             // desyncing the app's retry count from the device's and leaving the
             // UI counting down after the device had already given up).
             let approved: Bool = await withCheckedContinuation { cont in
-                BLEManager.shared.requestUnlock(timeout: remaining) { success in
+                BLEManager.shared.requestFreshUnlock(owner: owner, timeout: remaining) { success in
                     cont.resume(returning: success)
                 }
             }
 
             DispatchQueue.main.async {
-                guard let self = self, self.isVerifying else { return }
+                guard let self = self, self.isVerifying, self.activityToken == owner else { return }
 
                 if approved {
                     // Same race as OTP: trailing 0x23 LOCK_REQUEST may
@@ -316,11 +277,13 @@ class QuickFillViewModel: ObservableObject {
                     self.onAuthSuccess?()
                     // Fingerprint matched — read value and paste
                     Task {
-                        let value = await QuickFillBLEHelper.readValue(entry: entry)
+                        let value = await QuickFillBLEHelper.readValue(entry: entry, owner: owner)
                         DispatchQueue.main.async {
+                            guard self.isVerifying, self.activityToken == owner else { return }
                             self.stopVerification()
                             if let value = value {
-                                self.pasteAndClose(value)
+                                if entry.category == .otp { self.typeAndClose(value) }
+                                else { self.pasteAndClose(value) }
                             } else {
                                 self.onDismiss?()
                             }
@@ -340,12 +303,7 @@ class QuickFillViewModel: ObservableObject {
     /// device's). On a device-side terminal failure the gate is already gone,
     /// so this is only called from app-initiated closes.
     private func cancelDeviceGate() {
-        guard let entry = verifyEntry else { return }
-        if entry.category == .otp {
-            BLEManager.shared.cancelGateAndRelease()
-        } else {
-            BLEManager.shared.cancelUnlock()
-        }
+        if let owner = activityToken { BLEManager.shared.cancelUnlock(owner: owner) }
     }
 
     /// Called by the panel controller when the window closes while a
@@ -459,11 +417,14 @@ class QuickFillViewModel: ObservableObject {
 enum QuickFillBLEHelper {
     /// Read key value (after fingerprint already verified)
     /// Note: OTP is handled separately via requestOTP (device-side TOTP)
-    static func readValue(entry: QuickFillEntry) async -> String? {
+    static func readValue(entry: QuickFillEntry, owner: DeviceActivityCoordinator.Token) async -> String? {
         switch entry.category {
         case .ssh: return await readSSH(entry: entry)
-        case .api: return await readAPI(entry: entry)
-        case .otp: return nil  // OTP uses device-side computation via startOTPVerification
+        case .api: return await readAPIChunked(idx: UInt8(entry.index))
+        case .otp:
+            return await withCheckedContinuation { cont in
+                BLEManager.shared.requestOTP(owner: owner, idx: UInt8(entry.index)) { cont.resume(returning: $0) }
+            }
         }
     }
 
@@ -472,29 +433,6 @@ enum QuickFillBLEHelper {
             return nil
         }
         return SSHKeyCache.formatOpenSSHPublicKey(blob: sshEntry.publicKeyBlob, comment: sshEntry.name)
-    }
-
-    private static func readAPI(entry: QuickFillEntry) async -> String? {
-        // First attempt — if KEYSTORE/AUTH cooldown still active from a prior
-        // op (recent sudo / OTP_GET / etc.) the firmware lets the secret
-        // chunk through without prompting. Otherwise the second chunk
-        // (off=32, into key region) returns SEC_ERR_WAIT_FP → readKeyEntry
-        // returns nil. In that case fall back to AUTH_REQUEST + retry.
-        if let secret = await readAPIChunked(idx: UInt8(entry.index)) {
-            return secret
-        }
-
-        // Trigger FP gate via AUTH_REQUEST (existing infrastructure pops the
-        // gate sheet on fingerprintGateRequiredNotification).
-        let authed: Bool = await withCheckedContinuation { cont in
-            BLEManager.shared.requestUnlock(timeout: 30.0) { ok in
-                cont.resume(returning: ok)
-            }
-        }
-        guard authed else { return nil }
-
-        // After AUTH success, AUTH cooldown is fresh — retry.
-        return await readAPIChunked(idx: UInt8(entry.index))
     }
 
     private static func readAPIChunked(idx: UInt8) async -> String? {

@@ -289,7 +289,12 @@ struct DeviceTabView: View {
 
                             Spacer()
 
-                            if let level = viewModel.batteryLevel {
+                            if !viewModel.isDeviceConnected && !viewModel.needsBluetoothAttention {
+                                Button("device.retry.connection".localized) {
+                                    viewModel.retryDeviceConnection()
+                                }
+                                .controlSize(.small)
+                            } else if let level = viewModel.batteryLevel {
                                 Button {
                                     guard !isRefreshingBattery else { return }
                                     isRefreshingBattery = true
@@ -469,6 +474,7 @@ struct DeviceTabView: View {
             .padding(20)
         }
         .onAppear {
+            viewModel.retryDeviceConnection()
             fpViewModel.refresh()
             // 必须在页面级刷新，不能只放在两个双主机区块自己的 onAppear：
             // isSecondHostCandidate 依赖 slotBitmap，而 bitmap 为 0 时两块
@@ -499,11 +505,11 @@ struct DeviceTabView: View {
         .sheet(isPresented: $showingFingerprintDiag) {
             FingerprintDiagSheet(slotName: { fpViewModel.fingerprintName(for: $0) })
         }
-        .sheet(isPresented: $fpViewModel.gateController.isPresented) {
-            FingerprintGateSheet(controller: fpViewModel.gateController)
+        .sheet(item: fpViewModel.gateController.sheetItem) { presentation in
+            FingerprintGateSheet(controller: fpViewModel.gateController, presentation: presentation)
         }
-        .sheet(isPresented: $viewModel.gateController.isPresented) {
-            FingerprintGateSheet(controller: viewModel.gateController)
+        .sheet(item: viewModel.gateController.sheetItem) { presentation in
+            FingerprintGateSheet(controller: viewModel.gateController, presentation: presentation)
         }
     }
 
@@ -869,8 +875,8 @@ struct KeysTabView: View {
                 editingEntry = nil
             }
         }
-        .sheet(isPresented: $keystoreVM.gateController.isPresented) {
-            FingerprintGateSheet(controller: keystoreVM.gateController)
+        .sheet(item: keystoreVM.gateController.sheetItem) { presentation in
+            FingerprintGateSheet(controller: keystoreVM.gateController, presentation: presentation)
         }
         .overlay {
             if keystoreVM.isImporting {
@@ -1148,28 +1154,7 @@ struct KeysTabView: View {
         let name = input.stringValue.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return }
 
-        // KEY_GENERATE already has its own FP gate — no need for separate requestAuth()
-        let vm = keystoreVM
-        vm.isAdding = true
-        vm.gateController.successMessage = "ssh.generate.success".localized
-        BLEManager.shared.sshGenerateKey(name: name) { result in
-            DispatchQueue.main.async {
-                vm.isAdding = false
-                if let result = result {
-                    NSLog("SSH key generated: idx=%d", result.idx)
-                    let blob = SSHKeyCache.buildSSHPublicKeyBlob(publicKey: result.publicKey)
-                    let fp = SSHKeyCache.computeFingerprint(blob: blob)
-                    SSHKeyCache.shared.addEntry(SSHKeyCacheEntry(
-                        index: result.idx, name: name, publicKeyBlob: blob, fingerprint: fp
-                    ))
-                    vm.loadEntries(cat: .ssh)
-                    vm.gateController.reportSuccess()
-                } else {
-                    NSLog("SSH key generation failed or timed out")
-                    vm.gateController.reportFailed()
-                }
-            }
-        }
+        keystoreVM.generateSSHKey(name: name)
     }
 
     private func showCopiedNotification(_ text: String) {
@@ -2110,6 +2095,12 @@ struct PermissionsTabView: View {
                             set: { tryEnableScreenUnlock($0) }
                         )
                     )
+                    if screenUnlockEnabled && setupManager.hasAccessibilityPermission && !setupManager.canPostUnlockEvents {
+                        Label("permission.screen.unlock.postUnavailable".localized, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if screenUnlockEnabled && !viewModel.isPasswordConfigured {
                         loginPasswordMissingRow
                     }
@@ -2252,7 +2243,13 @@ struct PermissionsTabView: View {
         .padding(.bottom, 20)
         .overlay(alignment: .topTrailing) { pamCollapsedShield }
         }
-        .onAppear { refreshSSHConfigState() }
+        .onAppear {
+            refreshSSHConfigState()
+            setupManager.refreshUnlockAccess()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            setupManager.refreshUnlockAccess()
+        }
     }
 
     // MARK: - Section Header

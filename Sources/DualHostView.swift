@@ -1,4 +1,5 @@
 import AppKit
+import AuthInjectionKit
 import SwiftUI
 
 /// 双主机槽位的 UI 状态。
@@ -44,14 +45,19 @@ final class DualHostViewModel: ObservableObject {
     /// 只清对方的槽，本机的槽不动，所以设备不重启、连接不断。
     func clearOtherSlot() {
         guard !isClearing else { return }
+        guard let owner = DeviceActivityCoordinator.shared.tryBegin(.auth) else {
+            errorMessage = "keys.busy.auth".localized
+            return
+        }
         errorMessage = nil
         isClearing = true
         // 设备收到 SLOT_CLEAR(other) 会回 WAIT_FP 并等一次已登记指纹 —— 明确
         // 提示用户去按,否则"点了没反应"。门结果回来时清掉。
         gatePrompt = "dualhost.clear.press.fp".localized
         let target = otherSlot
-        ble.clearSlot(target) { [weak self] ok in
+        ble.clearSlot(target, owner: owner) { [weak self] ok in
             Task { @MainActor in
+                defer { DeviceActivityCoordinator.shared.end(owner) }
                 guard let self = self else { return }
                 self.isClearing = false
                 self.gatePrompt = nil

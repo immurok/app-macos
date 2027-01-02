@@ -8,6 +8,7 @@
 #   -a, --app         Build app
 #   -p, --pam         Build PAM module
 #   -s, --sign        Sign and deploy to /Applications
+#   --local-dev       Pin local peer trust and stage a signed development pair (-a required)
 #   --all             Build everything and deploy (default if no options)
 #
 
@@ -100,6 +101,10 @@ select_sign_identity() {
         done
     fi
 
+    if $LOCAL_DEV && [[ "${names[chosen]}" == "Developer ID Application:"* ]]; then
+        log_error "Use the standard build for Developer ID Application signing."
+        exit 1
+    fi
     SIGN_IDENTITY=${hashes[chosen]}
     if [ "$saved" != "$SIGN_IDENTITY" ]; then
         local pin_tmp
@@ -108,6 +113,35 @@ select_sign_identity() {
         mv "$pin_tmp" "$saved_id_file"
     fi
     log_info "Using pinned signing identity: ${names[chosen]} ($SIGN_IDENTITY)"
+}
+
+# Pin the certificate at compile time, independently of the runtime user's
+# environment, home directory and keychain selection. Swift imports the
+# literal from a generated Clang module. No generated source is tracked.
+prepare_local_signer() {
+    select_sign_identity
+    [[ "$SIGN_IDENTITY" =~ ^[[:xdigit:]]{40}$ ]] || exit 1
+    BUILD_ROOT=".build/local-dev/$SIGN_IDENTITY"
+    local include="$SCRIPT_DIR/$BUILD_ROOT/Signer"
+    local module='module ImmurokLocalSigner { header "Signer.h" export * }'
+    local header='#define IMMUROK_LOCAL_SIGNER "certificate leaf = H\"'"$SIGN_IDENTITY"'\""'
+    mkdir -p "$include"
+    # Keep Swift's module cache valid on repeat builds with the same signer.
+    if [[ ! -f "$include/module.modulemap" || "$(cat "$include/module.modulemap")" != "$module" ]]; then
+        printf '%s\n' "$module" > "$include/module.modulemap"
+    fi
+    if [[ ! -f "$include/Signer.h" || "$(cat "$include/Signer.h")" != "$header" ]]; then
+        printf '%s\n' "$header" > "$include/Signer.h"
+    fi
+    log_warn "Local development peer trust enabled. Do not distribute these binaries."
+}
+
+verify_peer() {
+    local args=("$1" "$2")
+    if $LOCAL_DEV; then
+        args+=(--local-dev "$SIGN_IDENTITY")
+    fi
+    /bin/bash "$SCRIPT_DIR/packaging/verify-approval-peer.sh" "${args[@]}"
 }
 
 # Build firmware
@@ -159,6 +193,10 @@ build_app() {
     # .build/<arch>-apple-macosx/release/，下面的 lipo 会拿到陈旧二进制。钉死
     # native 后端（已标 deprecated，但目前仍可用）保住每 arch 独立产物路径。
     local extra=(--build-system native)
+    if $LOCAL_DEV; then
+        extra+=(--scratch-path "$BUILD_ROOT" -Xswiftc -DIMMUROK_LOCAL_DEVELOPMENT
+                -Xswiftc -I -Xswiftc "$SCRIPT_DIR/$BUILD_ROOT/Signer")
+    fi
     if [ "$DO_TEST_HOOKS" = true ]; then
         extra+=(-Xswiftc -DTEST_HOOKS)
         log_warn "TEST_HOOKS build: TEST:* control plane compiled in — do not ship"
@@ -169,8 +207,8 @@ build_app() {
         mkdir -p "$APP_BUILD_DIR"
         for product in immurokApp imk; do
             lipo -create -output "$APP_BUILD_DIR/$product" \
-                ".build/arm64-apple-macosx/release/$product" \
-                ".build/x86_64-apple-macosx/release/$product"
+                "$BUILD_ROOT/arm64-apple-macosx/release/$product" \
+                "$BUILD_ROOT/x86_64-apple-macosx/release/$product"
         done
     else
         swift build -c release --arch "$APP_ARCH" "${extra[@]}"
@@ -185,20 +223,18 @@ prepare_bundle() {
     cd "$SCRIPT_DIR"
 
     # Ensure app bundle structure exists
-    mkdir -p immurok.app/Contents/{MacOS,Resources}
+    mkdir -p "$APP_BUNDLE"/Contents/{MacOS,Resources}
 
     # Copy executable (must be named "immurok" per Info.plist).
-    cp "$APP_BUILD_DIR/immurokApp" immurok.app/Contents/MacOS/immurok
+    cp "$APP_BUILD_DIR/immurokApp" "$APP_BUNDLE"/Contents/MacOS/immurok
 
     # Copy Info.plist
-    cp Resources/Info.plist immurok.app/Contents/
+    cp Resources/Info.plist "$APP_BUNDLE"/Contents/
 
     # Auto-increment build number
-    BUILD_NUM=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" immurok.app/Contents/Info.plist)
+    BUILD_NUM=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP_BUNDLE"/Contents/Info.plist)
     NEW_BUILD=$((BUILD_NUM + 1))
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NEW_BUILD" immurok.app/Contents/Info.plist
-    # Also update source Info.plist to persist
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NEW_BUILD" Resources/Info.plist
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NEW_BUILD" "$APP_BUNDLE"/Contents/Info.plist
     log_info "Build number: $BUILD_NUM -> $NEW_BUILD"
 
     # Build the uninstall pkg (nopayload, postinstall does all cleanup) and
@@ -212,7 +248,7 @@ prepare_bundle() {
         chmod +x "$UNINST_SCRIPTS/postinstall"
         pkgbuild --nopayload --scripts "$UNINST_SCRIPTS" \
             --identifier "com.immurok.uninstall" --version "1.0" \
-            immurok.app/Contents/Resources/immurok_uninstall.pkg >/dev/null
+            "$APP_BUNDLE"/Contents/Resources/immurok_uninstall.pkg >/dev/null
         rm -rf "$UNINST_SCRIPTS"
         log_info "Uninstall pkg (unsigned, dev) bundled in app Resources"
     else
@@ -221,7 +257,7 @@ prepare_bundle() {
 
     # Copy bundled OTA bridge firmware (1.6.0 HMAC bridge, frozen forever)
     if [ -f "Resources/fw-1.6.0-bridge.imfw" ]; then
-        cp "Resources/fw-1.6.0-bridge.imfw" immurok.app/Contents/Resources/
+        cp "Resources/fw-1.6.0-bridge.imfw" "$APP_BUNDLE"/Contents/Resources/
         log_info "OTA bridge firmware bundled in app Resources"
     else
         log_warn "OTA bridge firmware not found in Resources/"
@@ -229,19 +265,19 @@ prepare_bundle() {
 
     # Copy app icon
     if [ -f "Resources/AppIcon.icns" ]; then
-        cp Resources/AppIcon.icns immurok.app/Contents/Resources/
+        cp Resources/AppIcon.icns "$APP_BUNDLE"/Contents/Resources/
         log_info "App icon bundled"
     fi
 
     # Copy About-page logo (template PNG, tinted by accent color)
     if [ -f "Resources/icon.png" ]; then
-        cp Resources/icon.png immurok.app/Contents/Resources/
+        cp Resources/icon.png "$APP_BUNDLE"/Contents/Resources/
         log_info "About logo bundled"
     fi
 
     # Copy status bar icon template
     for f in Resources/StatusBarIconTemplate*.png; do
-        [ -f "$f" ] && cp "$f" immurok.app/Contents/Resources/
+        [ -f "$f" ] && cp "$f" "$APP_BUNDLE"/Contents/Resources/
     done
 
     # Build the repair pkg (re-adds the immurok PAM line after a macOS upgrade
@@ -256,7 +292,7 @@ prepare_bundle() {
         chmod +x "$REPAIR_SCRIPTS/postinstall"
         pkgbuild --nopayload --scripts "$REPAIR_SCRIPTS" \
             --identifier "com.immurok.repair" --version "1.0" \
-            immurok.app/Contents/Resources/immurok_repair.pkg >/dev/null
+            "$APP_BUNDLE"/Contents/Resources/immurok_repair.pkg >/dev/null
         rm -rf "$REPAIR_SCRIPTS"
         log_info "Repair pkg (unsigned, dev) bundled in app Resources"
     else
@@ -265,8 +301,8 @@ prepare_bundle() {
 
     # Copy localization files to app bundle
     if [ -d "Resources/Localization" ]; then
-        mkdir -p immurok.app/Contents/Resources/Localization
-        cp Resources/Localization/*.json immurok.app/Contents/Resources/Localization/
+        mkdir -p "$APP_BUNDLE"/Contents/Resources/Localization
+        cp Resources/Localization/*.json "$APP_BUNDLE"/Contents/Resources/Localization/
         log_info "Localization files bundled in app Resources"
     fi
 
@@ -274,10 +310,21 @@ prepare_bundle() {
     codesign --force --deep --sign "$SIGN_IDENTITY" \
         --entitlements immurok.entitlements \
         --options runtime \
-        immurok.app
+        "$APP_BUNDLE"
 
     # Verify signature
-    codesign -vv immurok.app
+    verify_peer "$APP_BUNDLE" com.immurok.app
+    codesign --force --identifier com.immurok.imk --options runtime --sign "$SIGN_IDENTITY" "$APP_BUILD_DIR/imk"
+    verify_peer "$APP_BUILD_DIR/imk" com.immurok.imk
+}
+
+finish_deployment() {
+    verify_peer /usr/local/bin/imk com.immurok.imk
+    verify_peer /Applications/immurok.app com.immurok.app
+    # Persist the build number only after verifying both installed copies.
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $NEW_BUILD" "$SCRIPT_DIR/Resources/Info.plist"
+    log_info "Verified installed App and imk (build $NEW_BUILD). Relaunching immurok..."
+    open /Applications/immurok.app
 }
 
 # Sign and deploy (interactive: sudo prompts in terminal)
@@ -296,22 +343,15 @@ sign_deploy() {
 
     log_info "Deploying to /Applications..."
     sudo rm -rf /Applications/immurok.app
-    sudo cp -r immurok.app /Applications/
+    sudo cp -r "$APP_BUNDLE" /Applications/
 
     log_info "App deployed to /Applications/immurok.app"
 
-    # Install imk CLI
-    if [ -f "$APP_BUILD_DIR/imk" ]; then
-        log_info "Installing imk CLI to /usr/local/bin..."
-        sudo mkdir -p /usr/local/bin
-        sudo cp "$APP_BUILD_DIR/imk" /usr/local/bin/imk
-        sudo chmod 755 /usr/local/bin/imk
-        log_info "imk CLI installed"
-    fi
-
-    # Relaunch
-    log_info "Relaunching immurok..."
-    open /Applications/immurok.app
+    log_info "Installing imk CLI to /usr/local/bin..."
+    sudo mkdir -p /usr/local/bin
+    sudo cp "$APP_BUILD_DIR/imk" /usr/local/bin/imk
+    sudo chmod 755 /usr/local/bin/imk
+    finish_deployment
 }
 
 # Agent deploy: all privileged ops in ONE `imk run --agent -- sudo` —
@@ -334,7 +374,7 @@ agent_deploy() {
         pkill -x immurok 2>/dev/null || true
         sleep 1
         rm -rf /Applications/immurok.app
-        cp -R '$SCRIPT_DIR/immurok.app' /Applications/
+        cp -R '$SCRIPT_DIR/$APP_BUNDLE' /Applications/
         mkdir -p /usr/local/bin
         cp '$SCRIPT_DIR/$APP_BUILD_DIR/imk' /usr/local/bin/imk
         chmod 755 /usr/local/bin/imk
@@ -347,9 +387,7 @@ agent_deploy() {
         exit 1
     fi
 
-    log_info "App deployed to /Applications/immurok.app, imk CLI updated"
-    log_info "Relaunching immurok..."
-    open /Applications/immurok.app
+    finish_deployment
 }
 
 # Parse arguments
@@ -358,6 +396,8 @@ DO_FLASH=false
 DO_PAM=false
 DO_APP=false
 APP_ARCH=universal
+BUILD_ROOT=".build"
+LOCAL_DEV=false
 DO_SIGN=false
 DO_AGENT=false
 DO_ALL=false
@@ -376,6 +416,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --firmware-only)
             DO_FIRMWARE=true
+            shift
+            ;;
+        --local-dev)
+            LOCAL_DEV=true
             shift
             ;;
         --arch)
@@ -417,6 +461,7 @@ while [[ $# -gt 0 ]]; do
             echo "  --firmware-only   Build firmware without flashing"
             echo "  -p, --pam         Build PAM module"
             echo "  -a, --app         Build app"
+            echo "  --local-dev       With -a, stage a local certificate build. Add -s to install."
             echo "  --arch ARCH        App architecture: x86_64, arm64 or universal (default)"
             echo "  -s, --sign        Sign and deploy to /Applications"
             echo "  --agent           Sign and deploy via imk single-sudo (for AI agents)"
@@ -432,9 +477,18 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-APP_BUILD_DIR=".build/universal/release"
+APP_BUNDLE="immurok.app"
+if $LOCAL_DEV; then
+    if ! $DO_APP || $DO_ALL; then
+        log_error "--local-dev requires -a and cannot be used with --all."
+        exit 1
+    fi
+    prepare_local_signer
+    APP_BUNDLE="$BUILD_ROOT/immurok.app"
+fi
+APP_BUILD_DIR="$BUILD_ROOT/universal/release"
 if [ "$APP_ARCH" != universal ]; then
-    APP_BUILD_DIR=".build/$APP_ARCH-apple-macosx/release"
+    APP_BUILD_DIR="$BUILD_ROOT/$APP_ARCH-apple-macosx/release"
 fi
 
 # Execute based on options
@@ -449,6 +503,10 @@ else
     $DO_FLASH && flash_firmware
     $DO_PAM && build_pam
     $DO_APP && build_app
+    if $LOCAL_DEV && ! $DO_SIGN && ! $DO_AGENT; then
+        prepare_bundle
+        log_info "Verified development pair: $APP_BUNDLE and $APP_BUILD_DIR/imk"
+    fi
     $DO_SIGN && sign_deploy
     $DO_AGENT && agent_deploy
 fi

@@ -5,6 +5,7 @@ let package = Package(
     name: "immurokApp",
     platforms: [.macOS(.v13)],
     targets: [
+        .target(name: "ApprovalKit", path: "ApprovalKit"),
         .target(
             name: "FirmwareUpdateKit",
             path: "FirmwareUpdateKit"
@@ -15,12 +16,23 @@ let package = Package(
         ),
         .executableTarget(
             name: "immurokApp",
-            dependencies: ["FirmwareUpdateKit", "AuthInjectionKit"],
+            dependencies: ["FirmwareUpdateKit", "AuthInjectionKit", "ApprovalKit"],
             path: "Sources"
         ),
         .executableTarget(
             name: "imk",
+            dependencies: ["ApprovalKit"],
             path: "CLISources"
+        ),
+        .testTarget(
+            name: "ImkTests",
+            dependencies: ["imk"],
+            path: "Tests/ImkTests"
+        ),
+        .testTarget(
+            name: "ApprovalTests",
+            dependencies: ["immurokApp"],
+            path: "Tests/ApprovalTests"
         ),
         .testTarget(
             name: "FirmwareUpdateKitTests",

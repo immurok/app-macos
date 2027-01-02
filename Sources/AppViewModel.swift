@@ -151,11 +151,9 @@ class AppViewModel: ObservableObject {
     }
 
     private var fingerprintObserver: Any?
-    private var gateObserver: Any?
     private var gateCancellable: AnyCancellable?
     private var fwUpdateCancellable: AnyCancellable?
     private var appUpdateCancellable: AnyCancellable?
-    private var pendingGatedOperation = false
 
     // 2026-05-16 battery sampling strategy:
     //   - NO BAS notify subscription (BLEManager explicitly writes CCCD=0).
@@ -197,16 +195,6 @@ class AppViewModel: ObservableObject {
                 self?.syncFingerprintCountFromCache()
             }
         }
-
-        // Only show gate when AppViewModel itself initiated a gated operation (factory reset)
-        gateObserver = NotificationCenter.default.addObserver(
-            forName: BLEManager.fingerprintGateRequiredNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self = self, self.pendingGatedOperation else { return }
-                self.gateController.onGateRequired()
-            }
-        }
     }
 
     private func updateBluetoothStatus() {
@@ -216,6 +204,11 @@ class AppViewModel: ObservableObject {
     func checkPasswordStatus() {
         // Password status now comes from device via GET_STATUS
         // Updated by refreshDeviceStatus()
+    }
+
+    func retryDeviceConnection() {
+        guard !isDeviceConnected else { return }
+        bleManager.connect()
     }
 
     /// Refresh device status (bitmap + paired)
@@ -325,7 +318,8 @@ class AppViewModel: ObservableObject {
 
                 // Serialize BLE commands to avoid responseCallback race:
                 // GET_STATUS first, then SSH key sync
-                self?.refreshDeviceStatus {
+                self?.refreshDeviceStatus { [weak self] in
+                    guard self?.bleManager.isDeviceVerified == true else { return }
                     SSHKeyCache.shared.sync {
                         NSLog("SSH key cache synced")
                         // Mirror SSH names from SSHKeyCache → KeyNameCache so
@@ -353,6 +347,13 @@ class AppViewModel: ObservableObject {
             }
         }
 
+        bleManager.onDeviceNameChanged = { [weak self] name in
+            Task { @MainActor in
+                guard let self, self.bleManager.deviceState == .connected(name: name) else { return }
+                self.deviceName = name
+            }
+        }
+
         bleManager.onDeviceDisconnected = { [weak self] in
             Task { @MainActor in
                 NSLog("Device disconnected")
@@ -368,7 +369,6 @@ class AppViewModel: ObservableObject {
                 self?.batteryVoltageMv = nil
                 self?.fingerprintCount = 0
                 self?.isDevicePaired = false
-                self?.pendingGatedOperation = false
                 self?.gateController.reset()
                 // Don't clear KeyNameCache on disconnect — the digest cache
                 // is designed to survive across disconnects. Reconnect's
@@ -455,16 +455,8 @@ class AppViewModel: ObservableObject {
             return
         }
 
-        gateController.present(title: "fingerprint.test".localized)
-
-        bleManager.requestUnlock(timeout: 30.0) { [weak self] success in
-            Task { @MainActor in
-                if success {
-                    self?.gateController.reportSuccess()
-                } else {
-                    self?.gateController.reportFailed()
-                }
-            }
+        if !gateController.testFingerprint() {
+            showAlert(title: "fingerprint.test".localized, message: "keys.busy.auth".localized)
         }
     }
 
@@ -929,9 +921,6 @@ class AppViewModel: ObservableObject {
 
     deinit {
         if let observer = fingerprintObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = gateObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         if let observer = screenLockObserver {

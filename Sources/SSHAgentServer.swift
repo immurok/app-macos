@@ -1,3 +1,4 @@
+import ApprovalKit
 /*
  * SSHAgentServer.swift - SSH Agent protocol server
  *
@@ -25,20 +26,29 @@ class SSHAgentServer {
     private let SSH_AGENTC_SIGN_REQUEST: UInt8 = 13
     private let SSH_AGENT_SIGN_RESPONSE: UInt8 = 14
 
+    private let clientSlots = DispatchSemaphore(value: 32)
     private var serverSocket: Int32 = -1
     private var isRunning = false
     let socketPath: String
 
     private init() {
-        let immurokDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".immurok")
-        try? FileManager.default.createDirectory(at: immurokDir, withIntermediateDirectories: true)
-        socketPath = immurokDir.appendingPathComponent("agent.sock").path
+        socketPath = LocalSocket.path("agent.sock")
     }
 
     // MARK: - SSH_AUTH_SOCK environment
 
     private static let prevAuthSockKey = "immurok.ssh.prevAuthSock"
+
+    /// Use the login session configuration rather than an untrusted CLI environment.
+    func configuredSocket() -> String? {
+        if UserDefaults.standard.bool(forKey: "immurok.sshAgentEnabled") {
+            return isRunning ? socketPath : nil
+        }
+        guard let path = Self.launchctlGetenv("SSH_AUTH_SOCK"), path != socketPath,
+              (try? LocalSocket.address(path)) != nil,
+              !path.contains(where: \.isNewline) else { return nil }
+        return path
+    }
 
     /// 把 SSH_AUTH_SOCK 指向本 agent（launchctl setenv，覆盖 GUI 会话 + 之后新开的终端窗口）。
     /// 首次设置前保存原值，供关闭功能时恢复。已开着的终端需重开或 re-login 才继承。
@@ -83,8 +93,10 @@ class SSHAgentServer {
         p.arguments = ["getenv", name]
         let pipe = Pipe(); p.standardOutput = pipe
         do {
-            try p.run(); p.waitUntilExit()
+            try p.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { return nil }
             let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return (s?.isEmpty ?? true) ? nil : s
         } catch { return nil }
@@ -93,20 +105,14 @@ class SSHAgentServer {
     // MARK: - Lifecycle
 
     func start() throws {
+        var addr = try LocalSocket.address(socketPath)
+        try FileManager.default.createDirectory(atPath: (socketPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         unlink(socketPath)
 
         serverSocket = socket(AF_UNIX, SOCK_STREAM, 0)
         guard serverSocket >= 0 else {
             NSLog("SSHAgentServer: socket() failed: %d", errno)
             throw SSHAgentError.socketCreationFailed
-        }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        socketPath.withCString { ptr in
-            withUnsafeMutablePointer(to: &addr.sun_path) { pathPtr in
-                _ = strcpy(pathPtr.withMemoryRebound(to: CChar.self, capacity: 104) { $0 }, ptr)
-            }
         }
 
         let bindResult = withUnsafePointer(to: &addr) { ptr in
@@ -170,8 +176,11 @@ class SSHAgentServer {
             var on: Int32 = 1
             setsockopt(clientSocket, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
 
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(clientSocket)
+            guard clientSlots.wait(timeout: .now()) == .success else { close(clientSocket); continue }
+            AuthCallerClassifier.rememberPeer(of: clientSocket)
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                defer { clientSlots.signal() }
+                handleClient(clientSocket)
             }
         }
     }
@@ -179,7 +188,10 @@ class SSHAgentServer {
     // MARK: - Client Handling
 
     private func handleClient(_ clientSocket: Int32) {
-        defer { close(clientSocket) }
+        defer {
+            AuthCallerClassifier.forgetPeer(of: clientSocket)
+            close(clientSocket)
+        }
 
         // Verify peer identity: only allow current user
         var euid: uid_t = 0
@@ -277,7 +289,7 @@ class SSHAgentServer {
         }
 
         let keyName = SSHKeyCache.shared.entries.first(where: { $0.index == idx })?.name ?? "key"
-        NSLog("SSHAgentServer: Sign request for key idx=%d (%@), data=%d bytes", idx, keyName, signData.count)
+        NSLog("SSHAgentServer: Sign request, data=%d bytes", signData.count)
 
         // KEY_SIGN is FP-gated and index-addressed — refuse while keystore
         // maintenance (batch delete reindexes entries) or another auth owns
@@ -290,21 +302,11 @@ class SSHAgentServer {
         }
         defer { DeviceActivityCoordinator.shared.end(activityToken) }
 
-        // Wait for BLE reconnection if device is temporarily disconnected
-        if !BLEManager.shared.deviceState.isConnected {
-            NSLog("SSHAgentServer: Device disconnected, waiting for reconnection...")
-            for _ in 0..<50 {  // 5 seconds, 100ms intervals
-                Thread.sleep(forTimeInterval: 0.1)
-                if BLEManager.shared.deviceState.isConnected { break }
-            }
-            guard BLEManager.shared.deviceState.isConnected else {
-                NSLog("SSHAgentServer: Reconnection timeout, sign failed")
-                sendFailure(clientSocket)
-                return
-            }
-            // Brief settle after reconnect; sshSign serializes via BLE command queue
-            Thread.sleep(forTimeInterval: 0.3)
-            NSLog("SSHAgentServer: Device reconnected, proceeding with sign")
+        // A foreground sign request should not wait behind a long idle backoff.
+        if !BLEManager.shared.deviceState.isConnected { BLEManager.shared.connect() }
+        guard BLEManager.shared.readiness.wait(reconnect: true) != nil else {
+            sendFailure(clientSocket)
+            return
         }
 
         // Hash the data (SHA-256)
@@ -313,18 +315,21 @@ class SSHAgentServer {
         // Spinner shows nothing until BLE response arrives (~100ms).
         // Device returns 0x10 (cooldown) or 0x11 (need FP) deterministically.
         let spinner = TerminalSpinner(clientSocket: clientSocket)
-
-        // Agent-originated sign (git push / ssh run by an AI agent, wrapped
-        // or not): raise the same HUD the sudo path shows, but only once the
-        // device says WAIT_FP. Manual ssh from a terminal → nil → no HUD.
+        guard BLEManager.shared.isDeviceVerified, let peer = ProcessIdentity(peerOf: clientSocket),
+              SSHKeyCache.shared.findIndex(forKeyBlob: keyBlob) == idx else {
+            sendFailure(clientSocket)
+            return
+        }
+        let task = ApprovalCooldown.shared.task(for: peer)
+        let ownTouch = OwnTouch(owner: activityToken, needed: !ApprovalCooldown.shared.canSign(peer: peer, key: keyBlob), task: task)
         let overlay = AgentGateOverlaySession(
             socketFD: clientSocket,
             service: "ssh-agent",
-            fallbackCommand: "ssh signing with key '\(keyName)'",
+            requested: "approval.signing".localized + "  " + keyName,
             kind: .secretAccess,
             onReject: {
                 NSLog("SSHAgentServer: sign rejected from overlay — cancelling gate")
-                BLEManager.shared.cancelGateAndRelease()
+                ownTouch.cancelGate()
             }
         )
 
@@ -348,7 +353,7 @@ class SSHAgentServer {
         let disconnectWatcher = ClientDisconnectWatcher.start(socket: clientSocket) {
             NSLog("SSHAgentServer: client gone (Ctrl+C) — cancelling sign gate")
             spinner?.abandon()
-            BLEManager.shared.cancelGateAndRelease()
+            ownTouch.cancelGate()
         }
         defer { disconnectWatcher.stop() }
 
@@ -356,21 +361,35 @@ class SSHAgentServer {
         let semaphore = DispatchSemaphore(value: 0)
         var signature: Data?
 
-        BLEManager.shared.sshSign(idx: UInt8(idx), hash: hash) { sig in
-            signature = sig
+        let isAllowed = ownTouch.obtain {
+            spinner?.start()
+            overlay?.gateRequired()
+        }
+        let dispatchedAt = ProcessInfo.processInfo.systemUptime
+        if isAllowed, ownTouch.active, task == ApprovalCooldown.shared.task(for: peer),
+           peer.matches(ProcessIdentity(peerOf: clientSocket)),
+           BLEManager.shared.isDeviceVerified, SSHKeyCache.shared.findIndex(forKeyBlob: keyBlob) == idx {
+            BLEManager.shared.sshSign(owner: activityToken, idx: UInt8(idx), hash: hash) { sig in
+                signature = sig
+                semaphore.signal()
+            }
+        } else {
             semaphore.signal()
         }
 
-        // Wait up to 50 seconds (30s FP gate + 15s ECDSA/param-update + 5s margin)
+        // Allow 25 seconds for a device gate and time for the signing operation.
         let result = semaphore.wait(timeout: .now() + 50.0)
         disconnectWatcher.stop()
         BLEManager.shared.onFingerprintAttemptFailed = previousAttemptFailed
         BLEManager.shared.onFingerprintGateApproved = previousGateApproved
         BLEManager.shared.onFingerprintGateRequired = previousGateRequired
 
-        guard result == .success, let sig = signature, sig.count == 64 else {
+        guard result == .success, ownTouch.active, peer.matches(ProcessIdentity(peerOf: clientSocket)),
+              BLEManager.shared.isDeviceVerified, let sig = signature, sig.count == 64,
+              ApprovalCooldown.shared.signed(peer: peer, key: keyBlob, generation: ownTouch.generation,
+                                             reused: !ownTouch.isNeeded, dispatchedAt: dispatchedAt, task: task) else {
             spinner?.dismiss()
-            overlay?.finish(result == .timedOut ? .timedOut : .denied)
+            overlay?.finish(result == .timedOut || ownTouch.result == .timedOut ? .timedOut : .denied)
             NSLog("SSHAgentServer: Sign failed (timeout or error)")
             sendFailure(clientSocket)
             return

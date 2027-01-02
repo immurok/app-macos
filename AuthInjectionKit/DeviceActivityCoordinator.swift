@@ -15,15 +15,16 @@ import Foundation
 public final class DeviceActivityCoordinator {
     public static let shared = DeviceActivityCoordinator()
 
-    public enum Activity: String {
+    public enum Activity: String, Sendable {
         case auth
         case keystoreMaintenance
+        case enrollment
     }
 
     /// Opaque ownership proof. `end` only releases when the token matches
     /// the current owner, so a stale completion path of a finished flow
     /// can never release a lock that a newer flow has since acquired.
-    public struct Token {
+    public struct Token: Equatable, Sendable {
         public let activity: Activity
         fileprivate let id: UInt64
     }
@@ -53,6 +54,14 @@ public final class DeviceActivityCoordinator {
         if current?.id == token.id {
             current = nil
         }
+    }
+
+    /// Capture the owner when the operation starts. Deferred callbacks must
+    /// compare the token again on the BLE queue before cancelling a gate.
+    public var currentToken: Token? {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
     }
 
     /// Kind of the activity currently holding the device, if any.

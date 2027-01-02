@@ -298,11 +298,8 @@ class KeyNameCache {
             // by an incomplete fetch).
             //
             // Mitigation: store whatever we managed to read but force
-            // checksum=0 so the next sync re-fetches. Also fire the gate
-            // notification — observers in *AddsState UI (KeystoreVM) will
-            // pop the FP sheet, the user verifies, AUTH cooldown lights up,
-            // and the subsequent sync succeeds. KeystoreVM's observer also
-            // listens during isLoading so first-tab-open works.
+            // checksum=0 so the next sync re-fetches. The foreground API
+            // view owns authentication and presents its own gate if needed.
             let incomplete = entries.count != count
             self.lock.lock()
             self.cache[cat.rawValue] = CachedCategory(
@@ -316,16 +313,6 @@ class KeyNameCache {
             if incomplete {
                 NSLog("KeyNameCache[%d]: incomplete fetch (got=%d, dev=%d) — keeping cache invalid",
                       cat.rawValue, entries.count, count)
-                if cat == .api {
-                    // API reads are FP-gated; an incomplete fetch is almost
-                    // certainly WAIT_FP fallout. Wake any active gate UI.
-                    DispatchQueue.main.async {
-                        NotificationCenter.default.post(
-                            name: BLEManager.fingerprintGateRequiredNotification,
-                            object: nil
-                        )
-                    }
-                }
             }
             completion()
         }

@@ -13,6 +13,7 @@ class SetupManager: ObservableObject {
     @Published var isSudoAuthEnabled = false
     @Published var isAuthorizationEnabled = false
     @Published var hasAccessibilityPermission = false
+    @Published private(set) var canPostUnlockEvents = false
     @Published var isAuthorizationConfigured = false
     @Published var isSudoLocalConfigured = false
     @Published var isLegacySudoConfigured = true
@@ -44,16 +45,22 @@ class SetupManager: ObservableObject {
 
     // MARK: - Status Checking
 
-    func refreshStatus() {
-        isPAMModuleInstalled = FileManager.default.fileExists(atPath: pamModuleDestination)
-        isSudoAuthEnabled = UserDefaults.standard.bool(forKey: "immurok.sudoAuthEnabled")
-        isAuthorizationEnabled = UserDefaults.standard.bool(forKey: "immurok.authorizationEnabled")
+    func refreshUnlockAccess() {
         let wasTrusted = hasAccessibilityPermission
-        hasAccessibilityPermission = AXIsProcessTrusted()
+        let access = UnlockAccess.current
+        hasAccessibilityPermission = access.ax
+        canPostUnlockEvents = access.post
         // 权限从无→有：通知重注册全局热键（首次安装时热键在无权限下注册会静默失效）
         if !wasTrusted && hasAccessibilityPermission {
             NotificationCenter.default.post(name: .accessibilityGranted, object: nil)
         }
+    }
+
+    func refreshStatus() {
+        isPAMModuleInstalled = FileManager.default.fileExists(atPath: pamModuleDestination)
+        isSudoAuthEnabled = UserDefaults.standard.bool(forKey: "immurok.sudoAuthEnabled")
+        isAuthorizationEnabled = UserDefaults.standard.bool(forKey: "immurok.authorizationEnabled")
+        refreshUnlockAccess()
         isAuthorizationConfigured = Self.authorizationLineConfigured(at: authorizationPath)
         // sudo_local 全版本由安装包写入（macOS 27 起写入可能被 TCC 拒绝），需要监控
         isSudoLocalConfigured = Self.authorizationLineConfigured(at: sudoLocalPath)

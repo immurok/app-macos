@@ -1,3 +1,4 @@
+import AuthInjectionKit
 /*
  * BLEManager.swift - BLE communication with immurok device
  *
@@ -61,6 +62,7 @@ enum ImmurokCommand: UInt8 {
     // Notification cmd from device:
     //   [0x34, 0x00=timeout, 0x01=按键已按下, 0x02=长按取消, 0x03=指纹已通过]
     case pairButton = 0x34
+    case authRevoke = 0x35
     case gateCancel = 0x37
     case challenge = 0x38
     // 双主机槽位（spec 2026-08-03-dual-host-design.md）
@@ -233,8 +235,8 @@ class BLEManager: NSObject {
     // MARK: - Callbacks
 
     var onDeviceConnected: ((String) -> Void)?
+    var onDeviceNameChanged: ((String) -> Void)?
     var onDeviceDisconnected: (() -> Void)?
-    var onUnlockResult: ((Bool) -> Void)?
     var onFingerprintMatch: ((UInt16) -> Void)?
     /// Long-press lock-screen request from device (held >= 2s on touch sensor).
     /// Fires regardless of FP match outcome — AppDelegate gates on screen state.
@@ -318,9 +320,14 @@ class BLEManager: NSObject {
 
     private var responseCallback: ((Data?) -> Void)?
     private var commandGeneration: UInt = 0  // Increments per sendCommand, used to scope timeouts
-    private var pendingGateCompletion: ((Bool) -> Void)?  // Waiting for FP gate result
-    private var pendingGateDataCompletion: ((Data?) -> Void)?  // Waiting for FP gate result with data (OTP)
-    private var gateGeneration: UInt = 0  // Increments per startGateTimeout, scopes gate timeouts
+    private var pendingGate: PendingFingerprintGate? {
+        didSet {
+            // A completed or interrupted WAIT_FP can leave a finger on the sensor.
+            // A sign operation running on an existing grant never waited for one.
+            if pendingGate == nil, oldValue?.awaitingTouch == true { legacyTouch.record() }
+        }
+    }
+    private var gateGeneration: UInt = 0  // Invalidates timeouts from previous gates
 
     // Pair-button state machine. Set after PAIR_INIT returns WAIT_BUTTON
     // and the device is waiting for the user to physically press its button.
@@ -330,6 +337,8 @@ class BLEManager: NSObject {
     private var pendingPairButton: ((Result<Data, PairFailureReason>) -> Void)?
     private var pendingPairButtonGeneration: UInt = 0
     private var fpFailureCount = 0  // FP_NOT_MATCH counter, max 2 then deny
+    // OTA writes can have short gaps with neither callback installed.
+    private var otaQuietUntil = DispatchTime.now()
     private var otaReadCallback: ((Data?) -> Void)?
     private var otaWriteReadyCallback: ((Bool) -> Void)?
     private var rssiCompletions: [(Int?) -> Void] = []  // 等 didReadRSSI 的回调（BLE 队列）
@@ -338,11 +347,11 @@ class BLEManager: NSObject {
     /// 最近一次从设备读到的固件版本，断链后仍保留，供熄屏时决定要不要挡睡眠。
     private static let lastFirmwareVersionKey = "immurok.lastFirmwareVersion"
     private var displaySleeping = false
-    private var connectingStartTime: Date?  // Tracks when .connecting state began
-    private static let connectingTimeout: TimeInterval = 10  // Max time in .connecting before reset
-    /// 本轮断连期间是否已记过「正在查找设备」类日志。重连定时器每秒跑一次 doConnect()，
-    /// 设备长期不在线（双机切走、不在身边）时每秒两条日志会让内存日志与日志页无限膨胀，
-    /// 导致 App 越跑越卡。每轮断连只记一次，startReconnectTimer() 开启新一轮时复位。
+    private var reconnectPolicy = DeviceReconnectPolicy()
+    private var verifyingCandidate = false
+    private var connectingStartTime: TimeInterval?
+    private static let connectingTimeout: TimeInterval = 10
+    // Log once per disconnected episode, even on an extended absence.
     private var searchLoggedThisEpisode = false
 
     private let queue = DispatchQueue(label: "com.immurok.ble", qos: .userInitiated)
@@ -359,7 +368,7 @@ class BLEManager: NSObject {
     // the callback; the wrong command would otherwise be "completed" with
     // bogus data and report success.
     private var currentCommand: ImmurokCommand?
-    private var commandQueue: [(command: ImmurokCommand, payload: [UInt8], timeout: TimeInterval, completion: (Data?) -> Void)] = []
+    private var commandQueue: [(command: ImmurokCommand, owner: DeviceActivityCoordinator.Token?, payload: [UInt8], timeout: TimeInterval, completion: (Data?) -> Void)] = []
 
     private var isOnBLEQueue: Bool {
         DispatchQueue.getSpecific(key: queueKey) == true
@@ -390,8 +399,10 @@ class BLEManager: NSObject {
     @objc private func onScreenDidSleep() {
         NSLog("BLEManager: Screen did sleep")
         Task { @MainActor in LogManager.shared.log("Screen sleep") }
-        displaySleeping = true
-        stopReconnectTimer()
+        queue.async {
+            self.displaySleeping = true
+            self.stopReconnectTimer()
+        }
         // 旧固件（< 1.9.2）每 30 分钟的电量通知会把睡眠中的 Mac 唤醒并点亮屏幕，
         // 只能让系统不进空闲睡眠来回避；新固件不再通知，放系统正常睡眠。
         // 主机睡眠时 BLE 链路并不断开，指纹触摸仍能唤醒。
@@ -412,100 +423,94 @@ class BLEManager: NSObject {
         NSLog("BLEManager: Screen did wake (deviceState.isConnected=%d, verified=%d)",
               deviceState.isConnected ? 1 : 0, isDeviceVerified ? 1 : 0)
         Task { @MainActor in LogManager.shared.log("Screen wake") }
-        displaySleeping = false
         if let activity = sleepActivity {
             ProcessInfo.processInfo.endActivity(activity)
             sleepActivity = nil
         }
         queue.async { [weak self] in
             guard let self = self else { return }
-            if !self.deviceState.isConnected {
-                self.deviceState = .disconnected
-                self.startReconnectTimer()
-            } else if !self.isDeviceVerified {
-                // Connected but not verified — reconnected during sleep without
-                // completing challenge. Re-run verification now.
-                let name = self.peripheral?.name ?? "immurok"
-                self.performChallengeVerification(name: name)
-            }
+            self.displaySleeping = false
+            self.restartSearch()
         }
     }
 
     // MARK: - Public Methods
 
     func connect() {
-        queue.async { [weak self] in
-            self?.doConnect()
-        }
+        queue.async { [weak self] in self?.restartSearch() }
+    }
+
+    private func restartSearch() {
+        guard !deviceState.isConnected else { return }
+        reconnectPolicy.restart()
+        doConnect()
     }
 
     private func doConnect() {
-        guard centralManager.state == .poweredOn else {
-            NSLog("BLEManager: Bluetooth not ready (state: %d)", centralManager.state.rawValue)
+        guard centralManager.state == .poweredOn, !displaySleeping,
+              !deviceState.isConnected, !verifyingCandidate else { return }
+        stopReconnectTimer()
+        let now = ProcessInfo.processInfo.systemUptime
+        if let start = connectingStartTime, let peripheral {
+            let remaining = Self.connectingTimeout - (now - start)
+            if remaining > 0 {
+                scheduleReconnect(after: remaining)
+            } else {
+                discardCandidate(peripheral)
+            }
             return
         }
 
-        // Already connected, no need to reconnect
-        if deviceState.isConnected {
-            stopReconnectTimer()
-            return
-        }
-
-        // Reset stale .connecting state — prevents deadlock when scan/connect silently fails
-        if deviceState == .connecting {
-            if let start = connectingStartTime,
-               Date().timeIntervalSince(start) < Self.connectingTimeout {
-                return  // Still within timeout, let current attempt finish
-            }
-            NSLog("BLEManager: Connecting timed out, resetting")
-            centralManager.stopScan()
-            // CoreBluetooth 的 connect() 永不超时：撤掉挂起的连接请求，不让它一直挂在 bluetoothd。
-            // 只对 .connecting 的外设撤；系统级 HID 链路不受 App 侧 cancel 影响。
-            if let p = peripheral, p.state == .connecting {
-                centralManager.cancelPeripheralConnection(p)
-            }
-            deviceState = .disconnected
-        }
-
-        deviceState = .connecting
-        connectingStartTime = Date()
-        let logSearch = !searchLoggedThisEpisode
-        searchLoggedThisEpisode = true
-        if logSearch {
-            NSLog("BLEManager: Looking for immurok device...")
+        if !searchLoggedThisEpisode {
+            searchLoggedThisEpisode = true
             Task { @MainActor in LogManager.shared.log("BLE: searching for connected devices...") }
         }
 
-        // Strategy 1: Check if our known peripheral is already connected (system auto-reconnect)
-        if let p = peripheral, p.state == .connected {
-            NSLog("BLEManager: Known peripheral already connected, re-discovering services")
-            p.delegate = self
-            p.discoverServices([IMMUROK_SERVICE_UUID, OTA_SERVICE_UUID, DEVICE_INFO_SERVICE_UUID, BATTERY_SERVICE_UUID])
+        // macOS owns the HID connection. Never start a scan or reconnect a
+        // device that has switched hosts. Names are optional display data.
+        let devices = centralManager.retrieveConnectedPeripherals(withServices: [IMMUROK_SERVICE_UUID])
+        let ids = devices.map { $0.identifier }
+        let preferred = devices.isEmpty ? nil : ImmurokSecurity.shared.verifiedDeviceID
+        guard let id = reconnectPolicy.next(in: ids, preferred: preferred, now: now),
+              let candidate = devices.first(where: { $0.identifier == id }) else {
+            scheduleReconnect(after: reconnectPolicy.nextDelay(in: ids, now: now))
             return
         }
 
-        // Strategy 2: Find connected devices by immurok service UUID
-        let connectedPeripherals = centralManager.retrieveConnectedPeripherals(
-            withServices: [IMMUROK_SERVICE_UUID]
-        )
-        for peripheral in connectedPeripherals {
-            if peripheral.name?.lowercased().contains("immurok") == true {
-                NSLog("BLEManager: Found connected device: %@", peripheral.name ?? "unknown")
-                self.peripheral = peripheral
-                peripheral.delegate = self
-                centralManager.connect(peripheral, options: nil)
-                return
-            }
-        }
+        deviceState = .connecting
+        connectingStartTime = now
+        peripheral = candidate
+        candidate.delegate = self
+        centralManager.connect(candidate, options: nil)
+        scheduleReconnect(after: Self.connectingTimeout)
+    }
 
-        // No connected device found — wait for system auto-reconnect (HID keyboard)
-        // App should never initiate scan/connect; the device is paired as HID keyboard
-        // and macOS will auto-connect it. Reconnect timer will retry doConnect() periodically.
-        if logSearch {
-            NSLog("BLEManager: No connected device found, waiting for system auto-reconnect...")
-        }
-        deviceState = .disconnected
+    /// Drop only our GATT client. Do not publish a failed candidate as a
+    /// connected device or tear down the user's verified pairing.
+    private func discardCandidate(_ candidate: CBPeripheral, identityMismatch: Bool = false) {
+        guard candidate === peripheral, deviceState == .connecting else { return }
+        reconnectPolicy.failed(candidate.identifier, identityMismatch: identityMismatch,
+                               now: ProcessInfo.processInfo.systemUptime)
+        peripheral = nil
+        candidate.delegate = nil
         connectingStartTime = nil
+        verifyingCandidate = false
+        deviceState = .disconnected
+        cmdCharacteristic = nil
+        rspCharacteristic = nil
+        otaCharacteristic = nil
+        if candidate.state == .connected || candidate.state == .connecting {
+            centralManager.cancelPeripheralConnection(candidate)
+        }
+        if currentCommand == .challenge {
+            commandGeneration &+= 1
+            responseCallback = nil
+            commandInFlight = false
+            currentCommand = nil
+        }
+        // Try the remaining candidates on the next queue turn. A miss
+        // schedules a bounded backoff instead of recursively connecting.
+        scheduleReconnect(after: 0)
     }
 
     func disconnect() {
@@ -514,63 +519,78 @@ class BLEManager: NSObject {
         }
     }
 
-    /// Request unlock via AUTH_REQUEST - device waits for fingerprint
-    /// Cancel a pending fingerprint-gated command on the device.
-    /// 仅发命令, 不释放队列 hold — 仅用于队列没被 hold 的场景.
-    /// 大部分 sheet cancel 路径应该用 cancelGateAndRelease().
-    func cancelGate() {
-        guard deviceState.isConnected else { return }
-        NSLog("BLEManager: Sending GATE_CANCEL")
-        sendCommand(.gateCancel) { _ in }
-    }
+    private var cancelledOwner: DeviceActivityCoordinator.Token?
 
-    /// Cancel + release hold + clear pending gate completion. 用于 sheet
-    /// 主动取消路径 (controller.cancel / sheet.onDisappear).
-    /// 根因: AUTH_REQUEST / ENROLL_START / DELETE_FP / KEY_SIGN 等返回
-    /// WAIT_FP 后 commandInFlight 被故意保持 true (handleData line 2271)
-    /// 锁住后续命令队列, 让 gate notification 不被错路由. cancelGate()
-    /// 调用 sendCommand 进队但不会 dequeue, 固件永远收不到 GATE_CANCEL.
-    /// 必须释放 hold 才能让 gateCancel 命令真正发出.
-    func cancelGateAndRelease() {
-        guard deviceState.isConnected else { return }
-        NSLog("BLEManager: cancelGateAndRelease — GATE_CANCEL + release hold")
-        sendCommand(.gateCancel) { _ in }
-        queue.async { [weak self] in
-            guard let self = self else { return }
-            // 清 pending gate completion 防止 25s 后超时回调误触发 showAlert
-            // (用户已主动 cancel, 不应再弹任何错误对话框).
-            let gateCb = self.pendingGateCompletion
-            let gateDataCb = self.pendingGateDataCompletion
-            self.pendingGateCompletion = nil
-            self.pendingGateDataCompletion = nil
-            self.releaseAuthHold()  // commandInFlight=false, drain queue
-            gateCb?(false)
-            gateDataCb?(nil)
+    /// WAIT_FP holds the command queue. Release that hold before sending
+    /// cancellation, and only for the request that owns it.
+    func cancelGateAndRelease(owner: DeviceActivityCoordinator.Token) {
+        queue.async {
+            guard self.deviceState.isConnected, DeviceActivityCoordinator.shared.currentToken == owner else { return }
+            self.cancelledOwner = owner
+            if self.authStarting || self.fingerprintResultCompletion != nil {
+                guard self.authOwner == owner else { return }
+                self.cancelCurrentUnlock()
+                return
+            }
+            if let gate = self.pendingGate,
+               gate.acceptsCancellation(from: owner, current: DeviceActivityCoordinator.shared.currentToken) {
+                self.cancelPendingGate()
+            } else if self.enrollment == owner, self.enrollmentTimeout != nil {
+                // The device can start collection just before the UI processes
+                // the gate result. A dismissal in this gap still cancels it.
+                self.cancelEnrollment(owner: owner)
+            }
         }
     }
 
-    /// User-initiated cancel of an in-flight `requestUnlock`. Tells the device
-    /// to stop blinking + clear its pending gate, then immediately resolves
-    /// the local completion with false so callers (PAM, etc.) can return DENY
-    /// without waiting for the 30s timeout.
-    func cancelUnlock() {
-        NSLog("BLEManager: Cancelling unlock request (user reject)")
-        cancelGate()
-        queue.async { [weak self] in
-            guard let self = self else { return }
-            self.fingerprintTimeoutWorkItem?.cancel()
-            self.fingerprintTimeoutWorkItem = nil
-            // fingerprintResultCompletion is the wrapper that signals the
-            // PAM socket semaphore. Calling with false drives the response
-            // path to "DENY".
-            let cb = self.fingerprintResultCompletion
-            self.fingerprintResultCompletion = nil
-            cb?(false)
-            // Release the AUTH_REQUEST queue hold so the gateCancel command
-            // queued by cancelGate() above actually drains and reaches the
-            // device — otherwise the device keeps blinking / waiting for
-            // fingerprint and the user sees no effect from clicking cancel.
-            self.releaseAuthHold()
+    /// Called on the BLE queue. A stale timeout must not cancel a later
+    /// request or drain normal traffic ahead of the device cancellation.
+    private func cancelPendingGate() {
+        guard let gate = pendingGate else { return }
+        gateGeneration &+= 1
+        pendingGate = nil
+        commandInFlight = false
+        currentCommand = nil
+        let generation = ApprovalCooldown.shared.generation
+        let previous = cleanupState
+        setCleanup(.inFlight)
+        gate.cancel(send: { command, receive in
+            guard generation == ApprovalCooldown.shared.generation, self.deviceState.isConnected else {
+                receive(nil)
+                return
+            }
+            self.sendCommand(command, completion: receive)
+        }) { response in
+            if generation == ApprovalCooldown.shared.generation, self.deviceState.isConnected {
+                if response == Data([0]) {
+                    self.setCleanup(.idle)
+                } else if response == Data([0xFD]), gate.command != .enrollStart {
+                    ApprovalCooldown.shared.revokeDevice()
+                    self.cleanupBusy(previous: previous, requiresBarrier: true)
+                } else {
+                    // This gate is no longer owned by the caller. Do not hand the
+                    // device to a successor until cancellation is confirmed.
+                    self.blockAndReconnect()
+                }
+            }
+            gate.reply(nil)
+        }
+    }
+
+    /// Resolve a cancelled wait after the device barrier or recovery attempt.
+    func cancelUnlock(owner: DeviceActivityCoordinator.Token) {
+        queue.async {
+            guard self.authOwner == owner else { return }
+            self.cancelCurrentUnlock()
+        }
+    }
+
+    private func cancelCurrentUnlock() {
+        if authStarting {
+            legacyTouch.record()
+            authCancelled = true
+        } else if fingerprintResultCompletion != nil {
+            finishAuth(.cancelled, cancel: true)
         }
     }
 
@@ -592,84 +612,277 @@ class BLEManager: NSObject {
         }
     }
 
-    func requestUnlock(timeout: TimeInterval = 30.0, completion: @escaping (Bool) -> Void) {
-        guard deviceState.isConnected else {
-            NSLog("BLEManager: Not connected")
-            completion(false)
-            return
+    func requestUnlock(owner: DeviceActivityCoordinator.Token, timeout: TimeInterval = 30, completion: @escaping (Bool) -> Void) {
+        startAuth(owner: owner, fresh: false, timeout: timeout) { completion($0 == .approved) }
+    }
+
+    static func supportsRevoke(_ version: String?) -> Bool? {
+        guard let parts = version?.split(separator: ".").prefix(3).compactMap({ Int($0) }),
+              parts.count == 3 else { return nil }
+        return !parts.lexicographicallyPrecedes([1, 9, 7])
+    }
+
+    private let cleanupLock = NSLock()
+    private var cleanupState: AuthorizationCleanup = .idle
+    var isCleaningUpAuthorization: Bool {
+        cleanupLock.lock(); defer { cleanupLock.unlock() }
+        return cleanupState != .idle
+    }
+    private func setCleanup(_ value: AuthorizationCleanup) {
+        cleanupLock.lock(); defer { cleanupLock.unlock() }
+        cleanupState = value
+    }
+
+    // Socket workers observe readiness. The BLE queue owns transitions and recovery.
+    let readiness = AuthorizationReadiness()
+    // Preserve recent activity across a quick reconnect. No grants live here.
+    private var legacyTouch = LegacyTouchGuard()
+    private var authBlocked = false
+    private var enrollment: DeviceActivityCoordinator.Token?
+    private var enrollmentTimeout: DispatchWorkItem?
+    private var statusWaiters: [(DeviceStatus?) -> Void] = []
+
+    private func finishEnrollment() {
+        enrollmentTimeout?.cancel()
+        enrollmentTimeout = nil
+        if let token = enrollment {
+            enrollment = nil
+            DeviceActivityCoordinator.shared.end(token)
         }
+    }
 
-        NSLog("BLEManager: Requesting unlock (AUTH_REQUEST)...")
-        // QuickFill / agent-overlay diagnostic: capture wall time on the call
-        // path so we can pin where the user-visible "wait for green LED"
-        // delay sits — queue (commandInFlight=true from a prior op?), BLE
-        // slave-latency wakeup (~1.26s worst case with latency=20, interval
-        // 30-60ms), or device-side processing.
-        let authReqStart = Date()
-        Task { @MainActor in LogManager.shared.log("AUTH_REQUEST start (t0)") }
-
-        sendCommand(.authRequest) { [weak self] response in
-            guard let self = self else {
-                completion(false)
-                return
-            }
-            let dt = Date().timeIntervalSince(authReqStart) * 1000
-            guard let response = response, response.count >= 1 else {
-                NSLog("BLEManager: No AUTH_REQUEST response (%.0f ms)", dt)
-                Task { @MainActor in LogManager.shared.log("AUTH_REQUEST no response (\(Int(dt)) ms)") }
-                completion(false)
-                return
-            }
-
-            let status = response[0]
-            NSLog("BLEManager: AUTH_REQUEST resp 0x%02x in %.0f ms", status, dt)
-            Task { @MainActor in LogManager.shared.log("AUTH_REQUEST resp 0x\(String(format: "%02x", status)) (\(Int(dt)) ms — green LED visible to user)") }
-            if status == ImmurokStatus.waitFingerprint.rawValue {
-                self.waitForFingerprintResult(timeout: timeout, completion: completion)
-            } else {
-                completion(false)
+    private func verifiedConnection() {
+        isDeviceVerified = true
+        readiness.update(.verified)
+        let generation = ApprovalCooldown.shared.generation
+        getDeviceStatus { [weak self] _ in
+            guard let self, self.deviceState.isConnected, self.isDeviceVerified,
+                  generation == ApprovalCooldown.shared.generation else { return }
+            if self.readiness.capability == nil {
+                self.getDeviceStatus { [weak self] _ in
+                    guard let self, generation == ApprovalCooldown.shared.generation else { return }
+                    self.readiness.capabilitiesUnavailable()
+                }
             }
         }
     }
 
-    private var fingerprintResultCompletion: ((Bool) -> Void)?
+    private func afterReady(_ work: @escaping (Bool) -> Void) {
+        if readiness.capability != nil { work(true); return }
+        let generation = ApprovalCooldown.shared.generation
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ready = self.readiness.wait() != nil
+            self.queue.async {
+                work(ready && generation == ApprovalCooldown.shared.generation && self.readiness.capability != nil)
+            }
+        }
+    }
+    private var authOwner: DeviceActivityCoordinator.Token?
+    private var authStarting = false
+    private var authCancelled = false
+    private var fingerprintResultCompletion: ((AuthorizationResult) -> Void)?
     private var fingerprintTimeoutWorkItem: DispatchWorkItem?
+    private var authDeadline = DispatchTime.now()
 
-    private func waitForFingerprintResult(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
-        fpFailureCount = 0
-        fingerprintTimeoutWorkItem?.cancel()
+    func requestFreshUnlock(owner: DeviceActivityCoordinator.Token, timeout: TimeInterval = 25, completion: @escaping (Bool) -> Void) {
+        startAuth(owner: owner, fresh: true, timeout: timeout) { result in
+            if result == .approved { ApprovalCooldown.shared.end() }
+            completion(result == .approved)
+        }
+    }
+
+    func requestDecision(owner: DeviceActivityCoordinator.Token, timeout: TimeInterval, generation: UUID,
+                         confirmed: Bool, completion: @escaping (AuthorizationResult) -> Void) {
+        startAuth(owner: owner, fresh: true, timeout: timeout, generation: generation,
+                  checkRecentTouch: !confirmed, completion: completion)
+    }
+
+    /// Caller owns the device for the entire operation, including cleanup.
+    func resetAuthorization(generation: UUID, boundary: KeystoreBatch.Boundary, completion: @escaping (Bool) -> Void) {
+        queue.async {
+            guard generation == ApprovalCooldown.shared.generation,
+                  !self.authStarting, self.fingerprintResultCompletion == nil,
+                  self.cleanupState.canStart else { completion(false); return }
+            self.afterReady { ready in
+                guard ready, generation == ApprovalCooldown.shared.generation else { completion(false); return }
+                self.revoke(cleanup: boundary.requiresCleanup) { completion($0 == .approved) }
+            }
+        }
+    }
+
+    private func blockAndReconnect() {
+        authBlocked = true
+        setCleanup(.blocked)
+        readiness.update(.blocked)
+        disconnect()
+    }
+
+    private func cleanupBusy(previous: AuthorizationCleanup, requiresBarrier: Bool, backgroundRetry: Bool = false) {
+        let state = previous.afterBusy(requiresBarrier: requiresBarrier, backgroundRetry: backgroundRetry)
+        setCleanup(state)
+        if state == .blocked {
+            blockAndReconnect()
+        } else if state != previous, let delay = state.retryDelay {
+            retryCleanup(state, generation: ApprovalCooldown.shared.generation, delay: delay)
+        }
+    }
+
+    private func retryCleanup(_ ticket: AuthorizationCleanup, generation: UUID, delay: TimeInterval) {
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.deviceState.isConnected,
+                  generation == ApprovalCooldown.shared.generation else { return }
+            // An early foreground attempt can still be awaiting its ACK when
+            // this timer fires. Keep the timer until the result is known.
+            if self.cleanupState == .inFlight {
+                self.retryCleanup(ticket, generation: generation, delay: 2)
+                return
+            }
+            guard !self.authBlocked, self.cleanupState.shouldRetry(ticket: ticket, generation: generation,
+                                                                  current: ApprovalCooldown.shared.generation) else { return }
+            // Never enqueue a delayed revoke behind a live operation. A batch
+            // may have gaps between writes but owns the device throughout.
+            guard !self.commandInFlight, !self.authStarting, self.enrollment == nil,
+                  self.fingerprintResultCompletion == nil, self.pendingGate == nil,
+                  self.otaReadCallback == nil,
+                  self.otaWriteReadyCallback == nil, DispatchTime.now() >= self.otaQuietUntil,
+                  self.readiness.capability != nil,
+                  let token = DeviceActivityCoordinator.shared.tryBegin(.auth) else {
+                self.retryCleanup(ticket, generation: generation, delay: 2)
+                return
+            }
+            self.revoke(cleanup: true, backgroundRetry: true) { _ in DeviceActivityCoordinator.shared.end(token) }
+        }
+    }
+
+    private func revoke(cleanup: Bool = false, backgroundRetry: Bool = false,
+                        _ completion: @escaping (AuthorizationResult) -> Void) {
+        ApprovalCooldown.shared.revokeDevice()
+        guard deviceState.isConnected, isDeviceVerified, !authBlocked, cleanupState.canStart,
+              let modern = readiness.capability else { completion(.unavailable); return }
+        let generation = ApprovalCooldown.shared.generation
+        let previous = cleanupState
+        setCleanup(.inFlight)
+        Revocation.run(modern: modern, current: {
+            self.deviceState.isConnected && generation == ApprovalCooldown.shared.generation
+        }, send: { retrying, receive in
+            if retrying { self.authBlocked = true }
+            self.sendCommand(modern ? .authRevoke : .gateCancel, completion: receive)
+        }, finish: { action, recovered in
+            switch action {
+            case .cleared:
+                self.authBlocked = false
+                self.setCleanup(.idle)
+                completion(recovered ? .unavailable : .approved)
+            case .busy:
+                self.cleanupBusy(previous: previous, requiresBarrier: cleanup, backgroundRetry: backgroundRetry)
+                completion(.busy)
+            case .incompatible, .reconnect, .retry:
+                self.authBlocked = true
+                self.setCleanup(.blocked)
+                self.readiness.update(.blocked)
+                if action == .incompatible {
+                    NSLog("BLEManager: authorization protocol mismatch")
+                } else {
+                    NSLog("BLEManager: authorization state lost, reconnecting")
+                    self.disconnect()
+                }
+                completion(.unavailable)
+            case nil:
+                completion(.unavailable)
+            }
+        })
+    }
+
+    private func startAuth(owner: DeviceActivityCoordinator.Token, fresh: Bool, timeout: TimeInterval, generation: UUID = ApprovalCooldown.shared.generation,
+                           checkRecentTouch: Bool = false,
+                           completion: @escaping (AuthorizationResult) -> Void) {
+        let deadline = DispatchTime.now() + min(25, max(0, timeout))
+        queue.async {
+            guard generation == ApprovalCooldown.shared.generation, self.deviceState.isConnected,
+                  !self.authBlocked, self.cleanupState.canStart, !self.authStarting, self.enrollment == nil, self.fingerprintResultCompletion == nil else {
+                completion(.unavailable)
+                return
+            }
+            guard owner == DeviceActivityCoordinator.shared.currentToken,
+                  owner != self.cancelledOwner else { completion(.cancelled); return }
+            self.authOwner = owner
+            self.authStarting = true
+            self.authCancelled = false
+            // Check on the BLE queue, including any match that arrived while
+            // cancelling a previous gate. The socket worker owns the HUD wait.
+            func pauseForConfirmation() -> Bool {
+                guard checkRecentTouch, let modern = self.readiness.capability,
+                      let until = self.legacyTouch.confirmationDeadline(modern: modern) else { return false }
+                self.authStarting = false
+                completion(.needsConfirmation(until: until))
+                return true
+            }
+            func arm(_ result: AuthorizationResult) {
+                guard generation == ApprovalCooldown.shared.generation else { completion(.unavailable); return }
+                guard result == .approved, !self.authCancelled, DeviceActivityCoordinator.shared.currentToken == owner,
+                      DispatchTime.now() < deadline else {
+                    self.authStarting = false
+                    completion(result != .approved ? result : (self.authCancelled ? .cancelled : .timedOut))
+                    return
+                }
+                guard !pauseForConfirmation() else { return }
+                self.sendCommand(.authRequest, owner: owner) { response in
+                    guard generation == ApprovalCooldown.shared.generation else { completion(.unavailable); return }
+                    self.authStarting = false
+                    guard response == Data([ImmurokStatus.waitFingerprint.rawValue]),
+                          !self.authCancelled, DeviceActivityCoordinator.shared.currentToken == owner,
+                          DispatchTime.now() < deadline else {
+                        self.legacyTouch.record()
+                        let failure: AuthorizationResult = self.authCancelled ? .cancelled :
+                            (DispatchTime.now() >= deadline ? .timedOut : .unavailable)
+                        if self.deviceState.isConnected {
+                            self.revoke(cleanup: true) { _ in completion(failure) }
+                        } else { completion(.unavailable) }
+                        return
+                    }
+                    self.fpFailureCount = 0
+                    self.authDeadline = deadline
+                    self.fingerprintResultCompletion = completion
+                    let timer = DispatchWorkItem { [weak self] in
+                        guard let self, generation == ApprovalCooldown.shared.generation,
+                              self.authDeadline == deadline else { return }
+                        self.finishAuth(.timedOut, cancel: true)
+                    }
+                    self.fingerprintTimeoutWorkItem = timer
+                    self.queue.asyncAfter(deadline: deadline, execute: timer)
+                }
+            }
+            self.afterReady { ready in
+                guard ready, !self.authCancelled, generation == ApprovalCooldown.shared.generation else {
+                    arm(.unavailable)
+                    return
+                }
+                guard !pauseForConfirmation() else { return }
+                if fresh || self.isCleaningUpAuthorization { self.revoke(arm) } else { arm(.approved) }
+            }
+        }
+    }
+
+    private func finishAuth(_ result: AuthorizationResult, cancel: Bool = false) {
+        guard let callback = fingerprintResultCompletion else { return }
+        // Even a cancellation or timeout can overlap a physical touch.
+        legacyTouch.record()
         fingerprintResultCompletion = nil
-
-        fingerprintResultCompletion = { [weak self] result in
-            self?.fingerprintTimeoutWorkItem?.cancel()
-            self?.fingerprintTimeoutWorkItem = nil
-            self?.fingerprintResultCompletion = nil
-            completion(result)
+        fingerprintTimeoutWorkItem?.cancel()
+        fingerprintTimeoutWorkItem = nil
+        let late = result == .approved && DispatchTime.now() >= authDeadline
+        commandInFlight = false
+        currentCommand = nil
+        if cancel || late {
+            revoke(cleanup: true) { _ in callback(late ? .timedOut : result) }
+        } else {
+            callback(result)
         }
-
-        let previousCallback = onUnlockResult
-        onUnlockResult = { [weak self] result in
-            NSLog("BLEManager: Fingerprint auth result received: %@", result ? "success" : "failed")
-            self?.fingerprintResultCompletion?(result)
-            self?.onUnlockResult = previousCallback
-        }
-
-        let timeoutItem = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            NSLog("BLEManager: Fingerprint timeout")
-            // Wrapped completion (line 418-422) clears fingerprintResultCompletion
-            // itself when fired; just release the BLE-queue hold here.
-            let hadHold = self.fingerprintResultCompletion != nil
-            self.fingerprintResultCompletion?(false)
-            self.onUnlockResult = previousCallback
-            if hadHold { self.releaseAuthHold() }
-        }
-        fingerprintTimeoutWorkItem = timeoutItem
-        queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
+        if !commandInFlight { dequeueNext() }
     }
 
     /// Request OTP computation on device (sends timestamp, device does HMAC-SHA1 + TOTP after FP)
-    func requestOTP(idx: UInt8, completion: @escaping (String?) -> Void) {
+    func requestOTP(owner: DeviceActivityCoordinator.Token, idx: UInt8, completion: @escaping (String?) -> Void) {
         guard deviceState.isConnected else {
             completion(nil)
             return
@@ -684,7 +897,7 @@ class BLEManager: NSObject {
             UInt8((ts >> 24) & 0xFF)
         ]
 
-        sendCommand(.keyOTPGet, payload: payload) { [weak self] response in
+        sendCommand(.keyOTPGet, owner: owner, payload: payload) { [weak self] response in
             guard let self = self, let response = response, response.count >= 1 else {
                 completion(nil)
                 return
@@ -696,7 +909,7 @@ class BLEManager: NSObject {
                 completion(String(data: response[1..<7], encoding: .ascii))
             } else if status == ImmurokStatus.waitFingerprint.rawValue {
                 // Wait for FP gate data result
-                self.pendingGateDataCompletion = { data in
+                self.armGate(owner: owner, command: .keyOTPGet) { data in
                     guard let data = data, data.count >= 7,
                           data[0] == ImmurokStatus.ok.rawValue else {
                         completion(nil)
@@ -704,40 +917,11 @@ class BLEManager: NSObject {
                     }
                     completion(String(data: data[1..<7], encoding: .ascii))
                 }
-                self.startGateTimeout()
                 // Same hook sshSign fires: lets CLISocketServer raise the
                 // agent overlay only when a real touch is needed.
                 self.onFingerprintGateRequired?()
             } else {
                 completion(nil)
-            }
-        }
-    }
-
-    /// Ask the device whether reading the secret half of an API entry needs
-    /// a fresh touch right now. Firmware answers a KEY_READ at offset >= 32
-    /// with SEC_ERR_WAIT_FP (0x11) when neither the KEYSTORE nor the AUTH
-    /// cooldown is active — without entering the gate or blinking — so this
-    /// is a side-effect-free probe. `imk get imk://api/...` used to fire an
-    /// unconditional AUTH_REQUEST first (a second touch even 2 s after
-    /// `imk run --agent` was approved, since firmware never short-circuits
-    /// AUTH_REQUEST on cooldown); with the probe a read inside the 10 s
-    /// AUTH cooldown goes straight through, matching KEY_SIGN / OTP.
-    /// completion(nil) = device unreachable / unexpected reply.
-    func apiSecretNeedsFingerprint(idx: UInt8, completion: @escaping (Bool?) -> Void) {
-        guard deviceState.isConnected else {
-            completion(nil)
-            return
-        }
-        sendCommand(.keyRead, payload: [KeystoreCategory.api.rawValue, idx, 32]) { response in
-            guard let response = response, response.count >= 1 else {
-                completion(nil)
-                return
-            }
-            switch response[0] {
-            case ImmurokStatus.waitFingerprint.rawValue: completion(true)
-            case ImmurokStatus.ok.rawValue:              completion(false)
-            default:                                     completion(nil)
             }
         }
     }
@@ -766,7 +950,42 @@ class BLEManager: NSObject {
     }
 
     /// Start fingerprint enrollment
-    func startEnrollment(slotId: UInt8, completion: @escaping (Bool) -> Void) {
+    func startEnrollment(slotId: UInt8, owner token: DeviceActivityCoordinator.Token,
+                         completion: @escaping (Bool) -> Void) {
+        guard token.activity == .enrollment else { completion(false); return }
+        queue.async {
+            guard self.deviceState.isConnected, !self.authBlocked, !self.authStarting, !self.isCleaningUpAuthorization,
+                  self.fingerprintResultCompletion == nil,
+                  DeviceActivityCoordinator.shared.currentToken == token, self.cancelledOwner != token else {
+                DeviceActivityCoordinator.shared.end(token)
+                completion(false)
+                return
+            }
+            self.enrollment = token
+            ApprovalCooldown.shared.end()
+            self.beginEnrollment(slotId: slotId, owner: token) { started in
+                if started, self.cancelledOwner == token {
+                    self.cancelEnrollment(owner: token) { _ in completion(false) }
+                    return
+                }
+                if started {
+                    // Preserve the device slot through collection. A missing final
+                    // enrollment notification must not strand every other request.
+                    let generation = ApprovalCooldown.shared.generation
+                    let timeout = DispatchWorkItem { [weak self] in
+                        guard let self, self.enrollment == token,
+                              generation == ApprovalCooldown.shared.generation else { return }
+                        self.cancelEnrollment(owner: token)
+                    }
+                    self.enrollmentTimeout = timeout
+                    self.queue.asyncAfter(deadline: .now() + 130, execute: timeout)
+                } else { self.finishEnrollment() }
+                completion(started)
+            }
+        }
+    }
+
+    private func beginEnrollment(slotId: UInt8, owner: DeviceActivityCoordinator.Token, completion: @escaping (Bool) -> Void) {
         guard deviceState.isConnected else {
             NSLog("BLEManager: Not connected")
             completion(false)
@@ -774,7 +993,7 @@ class BLEManager: NSObject {
         }
 
         NSLog("BLEManager: Starting enrollment for slot %d", slotId)
-        sendCommand(.enrollStart, payload: [slotId]) { [weak self] response in
+        sendCommand(.enrollStart, owner: owner, payload: [slotId]) { [weak self] response in
             guard let response = response, response.count >= 1 else {
                 NSLog("BLEManager: No enrollment response")
                 completion(false)
@@ -787,9 +1006,8 @@ class BLEManager: NSObject {
                 completion(true)
             } else if status == ImmurokStatus.waitFingerprint.rawValue {
                 NSLog("BLEManager: Enrollment waiting for FP gate")
-                self?.pendingGateCompletion = completion
-                self?.startGateTimeout()
-                DispatchQueue.main.async { NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil) }
+                self?.armGate(owner: owner, command: .enrollStart) { completion($0?.first == 0) }
+                BLEManager.notifyGateRequired(owner: owner)
             } else {
                 NSLog("BLEManager: Enrollment failed: 0x%02x", status)
                 completion(false)
@@ -798,30 +1016,35 @@ class BLEManager: NSObject {
     }
 
     /// Cancel active enrollment on device
-    func cancelEnrollment(completion: ((Bool) -> Void)? = nil) {
-        guard deviceState.isConnected else {
-            completion?(false)
-            return
-        }
-
-        NSLog("BLEManager: Cancelling enrollment")
-        sendCommand(.enrollCancel) { response in
-            let ok = response != nil && response!.count >= 1 && response![0] == ImmurokStatus.ok.rawValue
-            NSLog("BLEManager: Cancel enrollment result: %@", ok ? "OK" : "failed")
-            completion?(ok)
+    func cancelEnrollment(owner: DeviceActivityCoordinator.Token, completion: ((Bool) -> Void)? = nil) {
+        queue.async {
+            guard self.deviceState.isConnected, self.enrollment == owner else {
+                completion?(false)
+                return
+            }
+            self.sendCommand(.enrollCancel, owner: owner) { response in
+                guard self.enrollment == owner else { completion?(false); return }
+                let cancelled = response == Data([ImmurokStatus.ok.rawValue])
+                if !cancelled, self.deviceState.isConnected {
+                    self.blockAndReconnect()
+                }
+                self.finishEnrollment()
+                completion?(cancelled)
+            }
         }
     }
 
     /// Delete fingerprint
-    func deleteFingerprint(slotId: UInt8, completion: @escaping (Bool) -> Void) {
-        guard deviceState.isConnected else {
+    func deleteFingerprint(slotId: UInt8, owner: DeviceActivityCoordinator.Token,
+                           completion: @escaping (Bool) -> Void) {
+        guard deviceState.isConnected, DeviceActivityCoordinator.shared.currentToken == owner else {
             NSLog("BLEManager: Not connected")
             completion(false)
             return
         }
 
         NSLog("BLEManager: Deleting fingerprint slot %d", slotId)
-        sendCommand(.deleteFP, payload: [slotId]) { [weak self] response in
+        sendCommand(.deleteFP, owner: owner, payload: [slotId]) { [weak self] response in
             guard let response = response, response.count >= 1 else {
                 NSLog("BLEManager: No delete response")
                 completion(false)
@@ -834,9 +1057,8 @@ class BLEManager: NSObject {
                 completion(true)
             } else if status == ImmurokStatus.waitFingerprint.rawValue {
                 NSLog("BLEManager: Delete waiting for FP gate")
-                self?.pendingGateCompletion = completion
-                self?.startGateTimeout()
-                DispatchQueue.main.async { NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil) }
+                self?.armGate(owner: owner, command: .deleteFP) { completion($0?.first == 0) }
+                BLEManager.notifyGateRequired(owner: owner)
             } else {
                 NSLog("BLEManager: Delete failed: 0x%02x", status)
                 completion(false)
@@ -988,7 +1210,10 @@ class BLEManager: NSObject {
             let success = security.completePairing(deviceCompressedPubKey: Data(devicePubKey))
             NSLog("BLEManager: Pairing %@", success ? "succeeded" : "failed (App-side)")
             if success {
-                self.isDeviceVerified = true
+                if let id = self.peripheral?.identifier {
+                    security.saveVerifiedDevice(uuid: id.uuidString)
+                }
+                self.verifiedConnection()
             }
             completion(success ? nil : .generic)
             DispatchQueue.main.async { [weak self] in
@@ -1039,23 +1264,19 @@ class BLEManager: NSObject {
     /// 清除**另一个**槽（解绑不在身边的那台主机）。
     ///
     /// 设备先回 1 字节 `0x11`(WAIT_FP) 再等指纹，指纹过后才回最终状态 ——
-    /// 与 ENROLL_START / DELETE_FP 同一套门协议。必须走 pendingGateCompletion，
+    /// 与 ENROLL_START / DELETE_FP 同一套门协议。必须走 pendingGate，
     /// 否则那条 1 字节的 WAIT_FP 会被当成畸形应答，用户先看到一个错误弹窗、
     /// 之后才被要求按指纹（2026-08-04 实机反馈）。
     ///
     /// 成功后设备不重启 —— 本槽密钥完好。
-    func clearSlot(_ slot: UInt8, completion: @escaping (Bool) -> Void) {
+    func clearSlot(_ slot: UInt8, owner: DeviceActivityCoordinator.Token, completion: @escaping (Bool) -> Void) {
         guard deviceState.isConnected else { completion(false); return }
-        sendCommand(.slotClear, payload: [slot]) { [weak self] response in
+        sendCommand(.slotClear, owner: owner, payload: [slot]) { [weak self] response in
             guard let r = response, r.count >= 1 else { completion(false); return }
             if r[0] == ImmurokStatus.waitFingerprint.rawValue {
                 NSLog("BLEManager: SLOT_CLEAR waiting for FP gate")
-                self?.pendingGateCompletion = completion
-                self?.startGateTimeout()
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(
-                        name: BLEManager.fingerprintGateRequiredNotification, object: nil)
-                }
+                self?.armGate(owner: owner, command: .slotClear) { completion($0?.first == 0) }
+                BLEManager.notifyGateRequired(owner: owner)
                 return
             }
             // 无门路径（清自己的槽）应答是 [0x3C][status]。
@@ -1122,19 +1343,39 @@ class BLEManager: NSObject {
 
     /// A missing response leaves the last known device state intact.
     func getDeviceStatus(completion: @escaping (DeviceStatus?) -> Void) {
+        guard isOnBLEQueue else {
+            queue.async { self.getDeviceStatus(completion: completion) }
+            return
+        }
+        statusWaiters.append(completion)
+        guard statusWaiters.count == 1 else { return }
+        readStatus { result in
+            let waiters = self.statusWaiters
+            self.statusWaiters.removeAll()
+            for waiter in waiters { waiter(result) }
+        }
+    }
+
+    private func readStatus(completion: @escaping (DeviceStatus?) -> Void) {
+        let generation = ApprovalCooldown.shared.generation
         guard deviceState.isConnected else {
             completion(nil)
             return
         }
 
         sendCommand(.getStatus) { [weak self] response in
-            guard let response, let status = DeviceStatus(response: response) else {
+            guard generation == ApprovalCooldown.shared.generation, let response, let status = DeviceStatus(response: response) else {
                 completion(nil)
                 return
             }
 
             if let version = status.firmware {
                 self?.firmwareVersion = version
+                if let self, self.isDeviceVerified, !self.authBlocked, self.readiness.capability == nil,
+                   let modern = Self.supportsRevoke(version) {
+                    self.readiness.update(.capable(modern: modern))
+                    self.readiness.update(.ready(modern: modern))
+                }
                 UserDefaults.standard.set(version, forKey: Self.lastFirmwareVersionKey)
                 DispatchQueue.main.async {
                     self?.onFirmwareVersionRead?(version)
@@ -1146,9 +1387,16 @@ class BLEManager: NSObject {
                 let matchData = Data(response[10..<21])  // [0x21][page_id:2B][hmac:8B]
                 let (pageId, valid) = ImmurokSecurity.shared.verifyFingerprintMatch(data: matchData)
                 if valid {
+                    self?.legacyTouch.record()
                     NSLog("BLEManager: Pending FP match in GET_STATUS — page_id=%d", pageId)
                     Task { @MainActor in LogManager.shared.log("Pending FP match id=\(pageId)") }
                     self?.sendAck()
+                    guard let self, !self.authStarting, !self.isCleaningUpAuthorization,
+                          self.fingerprintResultCompletion == nil,
+                          DeviceActivityCoordinator.shared.currentActivity == nil else {
+                        completion(status)
+                        return
+                    }
                     DispatchQueue.main.async { [weak self] in
                         self?.onFingerprintMatch?(pageId)
                     }
@@ -1403,7 +1651,7 @@ class BLEManager: NSObject {
     /// Read a key entry via chunked reads (59B per chunk)
     /// Uses device-reported readable size (total_lo from first response) to respect
     /// firmware-enforced read limits (e.g. SSH private key area is masked).
-    func readKeyEntry(cat: KeystoreCategory, idx: UInt8, completion: @escaping (Data?) -> Void) {
+    func readKeyEntry(cat: KeystoreCategory, idx: UInt8, onExpired: (() -> Void)? = nil, completion: @escaping (Data?) -> Void) {
         guard deviceState.isConnected else {
             completion(nil)
             return
@@ -1414,6 +1662,11 @@ class BLEManager: NSObject {
 
         func readChunk(offset: Int) {
             self.sendCommand(.keyRead, payload: [cat.rawValue, idx, UInt8(offset)]) { response in
+                if cat == .api, offset >= 32, response == Data([ImmurokStatus.waitFingerprint.rawValue]) {
+                    onExpired?()
+                    completion(nil)
+                    return
+                }
                 guard let response = response, response.count > 3,
                       response[0] == ImmurokStatus.ok.rawValue else {
                     completion(nil)
@@ -1451,7 +1704,7 @@ class BLEManager: NSObject {
     }
 
     /// Write a complete key entry via chunked writes + commit (with FP gate)
-    func writeKeyEntry(cat: KeystoreCategory, idx: UInt8, data: Data, completion: @escaping (Bool) -> Void) {
+    func writeKeyEntry(owner: DeviceActivityCoordinator.Token, cat: KeystoreCategory, idx: UInt8, data: Data, completion: @escaping (Bool) -> Void) {
         guard deviceState.isConnected else {
             completion(false)
             return
@@ -1465,7 +1718,7 @@ class BLEManager: NSObject {
             var payload: [UInt8] = [cat.rawValue, idx, UInt8(offset)]
             payload.append(contentsOf: data[offset..<(offset + len)])
 
-            self.sendCommand(.keyWrite, payload: payload) { response in
+            self.sendCommand(.keyWrite, owner: owner, payload: payload) { response in
                 guard let response = response, response.count >= 1,
                       response[0] == ImmurokStatus.ok.rawValue else {
                     completion(false)
@@ -1475,7 +1728,7 @@ class BLEManager: NSObject {
                 let nextOffset = offset + len
                 if nextOffset >= data.count {
                     // All chunks written, send commit
-                    self.commitKeyEntry(cat: cat, idx: idx, completion: completion)
+                    self.commitKeyEntry(owner: owner, cat: cat, idx: idx, completion: completion)
                 } else {
                     writeChunk(offset: nextOffset)
                 }
@@ -1486,8 +1739,8 @@ class BLEManager: NSObject {
     }
 
     /// Commit staged key entry (with FP gate handling)
-    private func commitKeyEntry(cat: KeystoreCategory, idx: UInt8, completion: @escaping (Bool) -> Void) {
-        sendCommand(.keyCommit, payload: [cat.rawValue, idx]) { [weak self] response in
+    private func commitKeyEntry(owner: DeviceActivityCoordinator.Token, cat: KeystoreCategory, idx: UInt8, completion: @escaping (Bool) -> Void) {
+        sendCommand(.keyCommit, owner: owner, payload: [cat.rawValue, idx]) { [weak self] response in
             guard let response = response, response.count >= 1 else {
                 completion(false)
                 return
@@ -1497,11 +1750,8 @@ class BLEManager: NSObject {
             if status == ImmurokStatus.ok.rawValue {
                 completion(true)
             } else if status == ImmurokStatus.waitFingerprint.rawValue {
-                self?.pendingGateCompletion = completion
-                self?.startGateTimeout()
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil)
-                }
+                self?.armGate(owner: owner, command: .keyCommit) { completion($0?.first == 0) }
+                BLEManager.notifyGateRequired(owner: owner)
             } else {
                 completion(false)
             }
@@ -1509,13 +1759,13 @@ class BLEManager: NSObject {
     }
 
     /// Delete a key entry (with FP gate handling)
-    func deleteKeyEntry(cat: KeystoreCategory, idx: UInt8, completion: @escaping (Bool) -> Void) {
+    func deleteKeyEntry(owner: DeviceActivityCoordinator.Token, cat: KeystoreCategory, idx: UInt8, completion: @escaping (Bool) -> Void) {
         guard deviceState.isConnected else {
             completion(false)
             return
         }
 
-        sendCommand(.keyDelete, payload: [cat.rawValue, idx]) { [weak self] response in
+        sendCommand(.keyDelete, owner: owner, payload: [cat.rawValue, idx]) { [weak self] response in
             guard let response = response, response.count >= 1 else {
                 completion(false)
                 return
@@ -1525,11 +1775,8 @@ class BLEManager: NSObject {
             if status == ImmurokStatus.ok.rawValue {
                 completion(true)
             } else if status == ImmurokStatus.waitFingerprint.rawValue {
-                self?.pendingGateCompletion = completion
-                self?.startGateTimeout()
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil)
-                }
+                self?.armGate(owner: owner, command: .keyDelete) { completion($0?.first == 0) }
+                BLEManager.notifyGateRequired(owner: owner)
             } else {
                 completion(false)
             }
@@ -1597,7 +1844,7 @@ class BLEManager: NSObject {
 
     /// ECDSA P-256 sign a 32-byte hash using SSH key at idx (FP gated)
     /// Returns 64-byte signature (r||s, big-endian) on success
-    func sshSign(idx: UInt8, hash: Data, completion: @escaping (Data?) -> Void) {
+    func sshSign(owner: DeviceActivityCoordinator.Token, idx: UInt8, hash: Data, completion: @escaping (Data?) -> Void) {
         guard deviceState.isConnected, hash.count == 32 else {
             completion(nil)
             return
@@ -1607,7 +1854,7 @@ class BLEManager: NSObject {
         var payload: [UInt8] = [0x00, idx, 0x00]
         payload.append(contentsOf: hash)
 
-        sendCommand(.keySign, payload: payload, timeout: 15.0) { [weak self] response in
+        sendCommand(.keySign, owner: owner, payload: payload, timeout: 15.0) { [weak self] response in
             guard let self = self, let response = response, response.count >= 1 else {
                 completion(nil)
                 return
@@ -1627,8 +1874,8 @@ class BLEManager: NSObject {
             } else if status == ImmurokStatus.waitFingerprint.rawValue || status == 0x10 {
                 // 0x11 WAIT_FP = need fingerprint, 0x10 = cooldown (approved, signing in progress)
                 let needsFP = status == ImmurokStatus.waitFingerprint.rawValue
-                self.pendingGateCompletion = { success in
-                    guard success else {
+                self.armGate(owner: owner, command: .keySign, needsTouch: needsFP) { response in
+                    guard response?.first == 0 else {
                         completion(nil)
                         return
                     }
@@ -1640,12 +1887,9 @@ class BLEManager: NSObject {
                         completion(self.convertEndianness64(data))
                     }
                 }
-                self.startGateTimeout()
                 if needsFP {
                     self.onFingerprintGateRequired?()
-                    DispatchQueue.main.async {
-                        NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil)
-                    }
+                    BLEManager.notifyGateRequired(owner: owner)
                 } else {
                     self.onFingerprintGateApproved?()
                 }
@@ -1683,7 +1927,7 @@ class BLEManager: NSObject {
 
     /// Generate a new P-256 keypair on device (FP gated)
     /// Returns (index, publicKey_64B_BE) on success
-    func sshGenerateKey(name: String, completion: @escaping ((idx: Int, publicKey: Data)?) -> Void) {
+    func sshGenerateKey(owner: DeviceActivityCoordinator.Token, name: String, completion: @escaping ((idx: Int, publicKey: Data)?) -> Void) {
         guard deviceState.isConnected else {
             completion(nil)
             return
@@ -1697,7 +1941,7 @@ class BLEManager: NSObject {
         var payload: [UInt8] = [0x00]  // cat=SSH
         payload.append(contentsOf: nameBytes)
 
-        sendCommand(.keyGenerate, payload: payload, timeout: 15.0) { [weak self] response in
+        sendCommand(.keyGenerate, owner: owner, payload: payload, timeout: 15.0) { [weak self] response in
             guard let self = self, let response = response, response.count >= 1 else {
                 completion(nil)
                 return
@@ -1705,84 +1949,51 @@ class BLEManager: NSObject {
 
             let status = response[0]
 
-            let handleSuccess: (Data) -> Void = { response in
-                let newIdx: Int
-                if response.count >= 3 {
-                    newIdx = Int(response[2])
-                } else {
-                    newIdx = 0
-                }
-
+            func readKey(at index: Int) {
                 self.readResultBuffer { data in
-                    guard let data = data, data.count == 64 else {
-                        completion(nil)
-                        return
-                    }
-                    completion((idx: newIdx, publicKey: self.convertEndianness64(data)))
+                    guard let data, data.count == 64 else { completion(nil); return }
+                    completion((idx: index, publicKey: self.convertEndianness64(data)))
                 }
             }
 
-            if status == ImmurokStatus.ok.rawValue {
-                handleSuccess(response)
-            } else if status == ImmurokStatus.waitFingerprint.rawValue {
-                self.pendingGateCompletion = { success in
-                    // Note: the gate completion for KEY_GENERATE gets a response with new_idx
-                    // but we might not have it. Try reading from result buffer anyway.
-                    guard success else {
-                        completion(nil)
-                        return
-                    }
-                    // After FP gate, the device already executed generate.
-                    // The response was sent as notification. We need to get new_idx.
-                    // For simplicity, re-read the count to determine the new index.
+            func handleResult(_ result: Data?) {
+                guard let result, result.first == 0 else { completion(nil); return }
+                if result.count >= 3 {
+                    readKey(at: Int(result[2]))
+                } else {
+                    // Older devices may omit the appended index.
                     self.getKeyCount(cat: .ssh) { count in
-                        let newIdx = max(0, count - 1)
-                        self.readResultBuffer { data in
-                            guard let data = data, data.count == 64 else {
-                                completion(nil)
-                                return
-                            }
-                            completion((idx: newIdx, publicKey: self.convertEndianness64(data)))
-                        }
+                        guard count > 0 else { completion(nil); return }
+                        readKey(at: count - 1)
                     }
                 }
-                self.startGateTimeout()
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: BLEManager.fingerprintGateRequiredNotification, object: nil)
-                }
+            }
+
+            if status == ImmurokStatus.waitFingerprint.rawValue {
+                self.armGate(owner: owner, command: .keyGenerate, reply: handleResult)
+                BLEManager.notifyGateRequired(owner: owner)
             } else {
-                completion(nil)
+                handleResult(response)
             }
         }
     }
 
-    /// Timeout for fingerprint gate (30s)
-    private func startGateTimeout() {
+    private static func notifyGateRequired(owner: DeviceActivityCoordinator.Token) {
+        DispatchQueue.main.async {
+            guard DeviceActivityCoordinator.shared.currentToken == owner else { return }
+            NotificationCenter.default.post(name: fingerprintGateRequiredNotification, object: owner)
+        }
+    }
+
+    private func armGate(owner: DeviceActivityCoordinator.Token, command: ImmurokCommand, needsTouch: Bool = true,
+                         reply: @escaping (Data?) -> Void) {
+        pendingGate = PendingFingerprintGate(owner: owner, command: command, reply: reply, awaitingTouch: needsTouch)
         fpFailureCount = 0
         gateGeneration &+= 1
         let myGeneration = gateGeneration
-        queue.asyncAfter(deadline: .now() + 30.0) { [weak self] in
-            guard let self = self, self.gateGeneration == myGeneration else { return }
-            let hadHold = self.pendingGateDataCompletion != nil || self.pendingGateCompletion != nil
-            let dataCb = self.pendingGateDataCompletion
-            let gateCb = self.pendingGateCompletion
-            self.pendingGateDataCompletion = nil
-            self.pendingGateCompletion = nil
-            if hadHold {
-                self.releaseGateHold {
-                    if let cb = dataCb {
-                        NSLog("BLEManager: FP gate data timeout")
-                        cb(nil)
-                    }
-                    if let cb = gateCb {
-                        NSLog("BLEManager: FP gate timeout")
-                        cb(false)
-                    }
-                }
-            }
-            // Notify device to stop LED blinking and cancel pending gate.
-            // Queues behind any chained command from the callbacks above.
-            self.cancelGate()
+        queue.asyncAfter(deadline: .now() + 25) { [weak self] in
+            guard let self, self.gateGeneration == myGeneration else { return }
+            self.cancelPendingGate()
         }
     }
 
@@ -1801,34 +2012,49 @@ class BLEManager: NSObject {
         }
     }
 
-    private func sendCommand(_ command: ImmurokCommand, payload: [UInt8] = [], timeout: TimeInterval = 5.0, completion: @escaping (Data?) -> Void) {
+    private func sendCommand(_ command: ImmurokCommand, owner: DeviceActivityCoordinator.Token? = nil,
+                             payload: [UInt8] = [], timeout: TimeInterval = 5.0, completion: @escaping (Data?) -> Void) {
         if isOnBLEQueue {
             // Called from within a BLE callback chain — execute synchronously
-            enqueueOrExecute(command, payload: payload, timeout: timeout, completion: completion)
+            enqueueOrExecute(command, owner: owner, payload: payload, timeout: timeout, completion: completion)
         } else {
             // Called from external thread — dispatch to BLE queue
             queue.async { [weak self] in
-                self?.enqueueOrExecute(command, payload: payload, timeout: timeout, completion: completion)
+                self?.enqueueOrExecute(command, owner: owner, payload: payload, timeout: timeout, completion: completion)
             }
         }
     }
 
     /// Enqueue or execute a command (must be called on BLE queue)
-    private func enqueueOrExecute(_ command: ImmurokCommand, payload: [UInt8], timeout: TimeInterval, completion: @escaping (Data?) -> Void) {
+    private func enqueueOrExecute(_ command: ImmurokCommand, owner: DeviceActivityCoordinator.Token?,
+                                  payload: [UInt8], timeout: TimeInterval, completion: @escaping (Data?) -> Void) {
+        guard deviceState.isConnected || command == .challenge else {
+            completion(nil)
+            return
+        }
         if commandInFlight {
             let inFlight = currentCommand
             let depth = commandQueue.count + 1
             Task { @MainActor in
                 LogManager.shared.log("queued cmd=0x\(String(format: "%02x", command.rawValue)) behind 0x\(String(format: "%02x", inFlight?.rawValue ?? 0)) (depth \(depth))")
             }
-            commandQueue.append((command: command, payload: payload, timeout: timeout, completion: completion))
+            commandQueue.append((command: command, owner: owner, payload: payload, timeout: timeout, completion: completion))
             return
         }
-        executeSend(command, payload: payload, timeout: timeout, completion: completion)
+        executeSend(command, owner: owner, payload: payload, timeout: timeout, completion: completion)
     }
 
     /// Execute a command immediately (must be called on BLE queue, commandInFlight must be false)
-    private func executeSend(_ command: ImmurokCommand, payload: [UInt8], timeout: TimeInterval = 5.0, completion: @escaping (Data?) -> Void) {
+    private func executeSend(_ command: ImmurokCommand, owner: DeviceActivityCoordinator.Token?,
+                             payload: [UInt8], timeout: TimeInterval, completion: @escaping (Data?) -> Void) {
+        if let owner {
+            guard DeviceActivityCoordinator.shared.currentToken == owner,
+                  command == .enrollCancel || (owner != cancelledOwner && !isCleaningUpAuthorization && !authBlocked) else {
+                completion(nil)
+                if !commandInFlight { dequeueNext() }
+                return
+            }
+        }
         guard let cmdChar = cmdCharacteristic, let peripheral = peripheral else {
             completion(nil)
             dequeueNext()
@@ -1851,7 +2077,18 @@ class BLEManager: NSObject {
 
         commandGeneration &+= 1
         let myGeneration = commandGeneration
-        responseCallback = completion
+        responseCallback = { [weak self] response in
+            // A missing first reply can mean a lost WAIT_FP. Do not release a
+            // destructive operation while the device could still be waiting.
+            if response == nil, PendingFingerprintGate.canWait(for: command),
+               let self, self.deviceState.isConnected, let owner,
+               DeviceActivityCoordinator.shared.currentToken == owner {
+                self.pendingGate = PendingFingerprintGate(owner: owner, command: command, reply: completion)
+                self.cancelPendingGate()
+            } else {
+                completion(response)
+            }
+        }
 
         // Timeout — only fires if no newer command has been sent since
         queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
@@ -1875,7 +2112,7 @@ class BLEManager: NSObject {
     private func dequeueNext() {
         guard !commandQueue.isEmpty else { return }
         let next = commandQueue.removeFirst()
-        executeSend(next.command, payload: next.payload, timeout: next.timeout, completion: next.completion)
+        executeSend(next.command, owner: next.owner, payload: next.payload, timeout: next.timeout, completion: next.completion)
     }
 
     /// Release the commandInFlight hold taken when an FP gate was armed
@@ -1884,6 +2121,7 @@ class BLEManager: NSObject {
     /// of handleData: chained sendCommand calls inside `body` re-take the
     /// hold via executeSend, otherwise we drain. Must be called on BLE queue.
     private func releaseGateHold(_ body: () -> Void) {
+        gateGeneration &+= 1
         commandInFlight = false
         currentCommand = nil
         body()
@@ -1892,35 +2130,37 @@ class BLEManager: NSObject {
         }
     }
 
-    /// Release the commandInFlight hold taken when AUTH_REQUEST returned
-    /// WAIT_FP. Called at AUTH_OK / 3-fail / timeout sites so any command
-    /// that got queued during the FP-wait window (e.g. battery refresh
-    /// GET_STATUS) can drain. Must be called on BLE queue. Caller must
-    /// NOT clear fingerprintResultCompletion before calling — that
-    /// completion is fired by onUnlockResult on the main thread and
-    /// clearing it here would skip the actual user callback.
-    private func releaseAuthHold() {
-        if commandInFlight {
-            commandInFlight = false
-            currentCommand = nil
-            dequeueNext()
-        }
+    private func invalidateAuthorization() {
+        if authStarting || fingerprintResultCompletion != nil { legacyTouch.record() }
+        gateGeneration &+= 1
+        cancelledOwner = nil
+        authOwner = nil
+        readiness.update(.disconnected)
+        finishEnrollment()
+        firmwareVersion = nil
+        isDeviceVerified = false
+        ApprovalCooldown.shared.disconnected()
+        authCancelled = true
+        authStarting = false
+        fingerprintTimeoutWorkItem?.cancel()
+        let failed = fingerprintResultCompletion
+        fingerprintResultCompletion = nil
+        failed?(.unavailable)
+        let gate = pendingGate
+        pendingGate = nil
+        gate?.reply(nil)
+        setCleanup(.idle)
+        authBlocked = false
     }
 
-    private func startReconnectTimer(immediately: Bool = true) {
+    private func scheduleReconnect(after delay: TimeInterval) {
         stopReconnectTimer()
-        searchLoggedThisEpisode = false
+        guard !displaySleeping, centralManager.state == .poweredOn else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
-        timer.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            if !self.deviceState.isConnected {
-                self.doConnect()
-            }
-        }
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in self?.doConnect() }
         reconnectTimer = timer
         timer.resume()
-        if immediately { doConnect() }
     }
 
     private func stopReconnectTimer() {
@@ -1935,6 +2175,7 @@ class BLEManager: NSObject {
     /// Firmware may return empty data if async operation (e.g. ERASE) is still in progress.
     /// We retry reads every pollInterval until non-empty data arrives or timeout.
     func otaWriteAndRead(data: Data, timeout: TimeInterval = 5.0, pollInterval: TimeInterval = 0.2, completion: @escaping (Data?) -> Void) {
+        queue.async { self.otaQuietUntil = .now() + 15 }
         guard let otaChar = otaCharacteristic, let peripheral = peripheral else {
             NSLog("BLEManager: OTA characteristic not available")
             completion(nil)
@@ -1979,6 +2220,7 @@ class BLEManager: NSObject {
     /// Requires firmware to have requested latency 0 during OTA.
     /// Data integrity verified by SHA256+HMAC at OTA END.
     func otaWriteOnly(data: Data, completion: @escaping (Bool) -> Void) {
+        queue.async { self.otaQuietUntil = .now() + 15 }
         guard let otaChar = otaCharacteristic, let peripheral = peripheral else {
             completion(false)
             return
@@ -1999,8 +2241,11 @@ class BLEManager: NSObject {
     }
 
     func stop() {
-        stopReconnectTimer()
-        disconnect()
+        queue.async {
+            self.displaySleeping = true
+            self.stopReconnectTimer()
+            self.disconnect()
+        }
     }
 }
 
@@ -2020,21 +2265,25 @@ extension BLEManager: CBCentralManagerDelegate {
             } else if displaySleeping {
                 NSLog("BLEManager: Screen locked, defer reconnect until unlock")
             } else {
-                startReconnectTimer()
+                restartSearch()
             }
 
         case .unauthorized:
             bluetoothAuthStatus = .denied
             NSLog("BLEManager: Bluetooth permission denied")
 
-        case .poweredOff:
-            bluetoothAuthStatus = .poweredOff
-            NSLog("BLEManager: Bluetooth is powered off")
+        case .poweredOff, .resetting:
+            bluetoothAuthStatus = central.state == .poweredOff ? .poweredOff : .notDetermined
+            NSLog("BLEManager: Bluetooth unavailable")
             // Bluetooth off implicitly disconnects all peripherals,
             // but didDisconnectPeripheral may not be called
             if deviceState != .disconnected {
                 deviceState = .disconnected
                 isDeviceVerified = false
+                peripheral?.delegate = nil
+                peripheral = nil
+                connectingStartTime = nil
+                verifyingCandidate = false
                 cmdCharacteristic = nil
                 rspCharacteristic = nil
                 otaCharacteristic = nil
@@ -2045,10 +2294,7 @@ extension BLEManager: CBCentralManagerDelegate {
                 let pending = commandQueue
                 commandQueue.removeAll()
                 for item in pending { item.completion(nil) }
-                if let cb = pendingGateCompletion {
-                    pendingGateCompletion = nil
-                    cb(false)
-                }
+                invalidateAuthorization()
                 onDeviceDisconnected?()
             }
             stopReconnectTimer()
@@ -2056,9 +2302,6 @@ extension BLEManager: CBCentralManagerDelegate {
         case .unsupported:
             bluetoothAuthStatus = .unsupported
             NSLog("BLEManager: Bluetooth is not supported")
-
-        case .resetting:
-            NSLog("BLEManager: Bluetooth is resetting")
 
         case .unknown:
             bluetoothAuthStatus = .notDetermined
@@ -2077,19 +2320,8 @@ extension BLEManager: CBCentralManagerDelegate {
         }
     }
 
-    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
-                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        if peripheral.name?.lowercased().contains("immurok") == true {
-            NSLog("BLEManager: Discovered device: %@", peripheral.name ?? "unknown")
-            centralManager.stopScan()
-
-            self.peripheral = peripheral
-            peripheral.delegate = self
-            centralManager.connect(peripheral, options: nil)
-        }
-    }
-
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral, deviceState == .connecting else { return }
         NSLog("BLEManager: Connected to %@", peripheral.name ?? "unknown")
         Task { @MainActor in LogManager.shared.log("BLE connected: \(peripheral.name ?? "unknown")") }
         peripheral.discoverServices([IMMUROK_SERVICE_UUID, OTA_SERVICE_UUID, DEVICE_INFO_SERVICE_UUID, BATTERY_SERVICE_UUID])
@@ -2097,6 +2329,12 @@ extension BLEManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard peripheral === self.peripheral else { return }
+        if deviceState == .connecting {
+            discardCandidate(peripheral)
+            return
+        }
+        peripheral.delegate = nil
+        self.peripheral = nil
         deviceState = .disconnected
         cmdCharacteristic = nil
         rspCharacteristic = nil
@@ -2126,19 +2364,12 @@ extension BLEManager: CBCentralManagerDelegate {
         rssiCompletions.removeAll()
         for cb in pendingRSSI { cb(nil) }
         otaCharacteristic = nil
-        firmwareVersion = nil
-        isDeviceVerified = false
+        invalidateAuthorization()
 
         // Flush command queue
         let pending = commandQueue
         commandQueue.removeAll()
         for item in pending { item.completion(nil) }
-
-        // Cancel pending fingerprint gate
-        if let cb = pendingGateCompletion {
-            pendingGateCompletion = nil
-            cb(false)
-        }
 
         // Cancel pending pair-button wait
         if let cb = pendingPairButton {
@@ -2148,8 +2379,9 @@ extension BLEManager: CBCentralManagerDelegate {
 
         onDeviceDisconnected?()
 
+        searchLoggedThisEpisode = false
         if !displaySleeping {
-            startReconnectTimer(immediately: false)
+            scheduleReconnect(after: 1)
         } else {
             // Don't reconnect during sleep — active BLE reconnection can wake macOS.
             // Reconnection is deferred to onScreenDidWake.
@@ -2159,10 +2391,7 @@ extension BLEManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         NSLog("BLEManager: Failed to connect: %@", error?.localizedDescription ?? "unknown")
-        deviceState = .disconnected
-        if !displaySleeping {
-            startReconnectTimer()
-        }
+        discardCandidate(peripheral)
     }
 }
 
@@ -2170,6 +2399,7 @@ extension BLEManager: CBCentralManagerDelegate {
 
 extension BLEManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         // 127 是 HCI 的「RSSI 不可用」
         let value: Int? = (error == nil && RSSI.intValue != 127) ? RSSI.intValue : nil
         let pending = rssiCompletions
@@ -2178,89 +2408,102 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let services = peripheral.services else { return }
+        guard peripheral === self.peripheral, deviceState == .connecting, !verifyingCandidate else { return }
+        guard error == nil,
+              let service = peripheral.services?.first(where: { $0.uuid == IMMUROK_SERVICE_UUID }) else {
+            discardCandidate(peripheral)
+            return
+        }
+        peripheral.discoverCharacteristics([IMMUROK_CMD_CHAR_UUID, IMMUROK_RSP_CHAR_UUID], for: service)
+    }
 
-        for service in services {
-            if service.uuid == IMMUROK_SERVICE_UUID {
-                NSLog("BLEManager: Found immurok service")
-                peripheral.discoverCharacteristics([IMMUROK_CMD_CHAR_UUID, IMMUROK_RSP_CHAR_UUID], for: service)
-            } else if service.uuid == OTA_SERVICE_UUID {
-                NSLog("BLEManager: Found OTA service")
-                peripheral.discoverCharacteristics([OTA_CHAR_UUID], for: service)
-            } else if service.uuid == DEVICE_INFO_SERVICE_UUID {
-                NSLog("BLEManager: Found Device Information service")
-                peripheral.discoverCharacteristics([FIRMWARE_REV_CHAR_UUID], for: service)
-            } else if service.uuid == BATTERY_SERVICE_UUID {
-                NSLog("BLEManager: Found Battery service")
-                peripheral.discoverCharacteristics([BATTERY_LEVEL_CHAR_UUID], for: service)
+    private func verifyCandidate(_ device: CBPeripheral) {
+        stopReconnectTimer()
+        connectingStartTime = nil
+        verifyingCandidate = true
+        let security = ImmurokSecurity.shared
+        guard security.isPaired else {
+            acceptCandidate(device, verified: false)
+            return
+        }
+
+        // Preserve the fast path for a previously verified system bond.
+        if security.verifiedDeviceID == device.identifier {
+            Task { @MainActor in LogManager.shared.log("Device verified (cached)") }
+            acceptCandidate(device, verified: true)
+            return
+        }
+
+        let nonce = security.generateChallenge()
+        let connection = rspCharacteristic
+        sendCommand(.challenge, payload: Array(nonce)) { [weak self] response in
+            guard let self, self.verifyingCandidate, self.peripheral === device,
+                  self.rspCharacteristic === connection else { return }
+            let decision = DeviceReconnectPolicy.decision(
+                response: response,
+                soleCandidate: self.centralManager.retrieveConnectedPeripherals(
+                    withServices: [IMMUROK_SERVICE_UUID]).map { $0.identifier } == [device.identifier]
+            ) { security.verifyChallengeResponse(nonce: nonce, response: $0) }
+            switch decision {
+            case .verified:
+                security.saveVerifiedDevice(uuid: device.identifier.uuidString)
+                Task { @MainActor in LogManager.shared.log("Device verified") }
+                self.acceptCandidate(device, verified: true)
+            case .setup:
+                self.acceptCandidate(device, verified: false)
+            case .reject, .retry:
+                Task { @MainActor in
+                    LogManager.shared.log(decision == .reject ? "BLE: candidate rejected" : "BLE: verification unavailable")
+                }
+                self.discardCandidate(device, identityMismatch: decision == .reject)
             }
         }
     }
 
-    /// Challenge-response verification after GATT ready.
-    /// Sends 8-byte nonce, verifies HMAC response, then triggers onDeviceConnected.
-    private func performChallengeVerification(name: String) {
-        guard ImmurokSecurity.shared.isPaired else {
-            // Not paired yet — skip challenge, mark unverified
-            NSLog("BLEManager: No pairing key, skipping challenge")
+    private func acceptCandidate(_ device: CBPeripheral, verified: Bool) {
+        verifyingCandidate = false
+        reconnectPolicy.restart()
+        let name = DeviceReconnectPolicy.displayName(device.name)
+        readiness.update(.connected)
+        deviceState = .connected(name: name)
+        if verified {
+            verifiedConnection()
+        } else {
+            // First binding or a reset device. Only explicit pairing can
+            // replace an existing local key.
             isDeviceVerified = false
-            testEventTap?(.connected(name))
-            onDeviceConnected?(name)
-            return
+            readiness.update(.blocked)
         }
-
-        // Fast path: if this device UUID was previously verified, trust it.
-        // BLE bond already authenticates the device; HMAC on every FP match
-        // provides ongoing verification.
-        if let uuid = self.peripheral?.identifier.uuidString,
-           ImmurokSecurity.shared.isVerifiedDevice(uuid: uuid) {
-            NSLog("BLEManager: Device %@ cached as verified, skipping challenge", uuid)
-            isDeviceVerified = true
-            Task { @MainActor in LogManager.shared.log("Device verified (cached)") }
-            testEventTap?(.connected(name))
-            onDeviceConnected?(name)
-            return
-        }
-
-        let nonce = ImmurokSecurity.shared.generateChallenge()
-        let connection = rspCharacteristic
-        sendCommand(.challenge, payload: Array(nonce)) { [weak self] response in
-            guard let self, self.deviceState.isConnected, self.rspCharacteristic === connection else { return }
-
-            if let data = response, data.count >= 9, data[0] == ImmurokCommand.challenge.rawValue {
-                let hmac = data[1..<9]
-                if ImmurokSecurity.shared.verifyChallengeResponse(nonce: nonce, response: Data(hmac)) {
-                    NSLog("BLEManager: Challenge verification OK")
-                    self.isDeviceVerified = true
-                    // Cache device UUID for future fast-path verification
-                    if let uuid = self.peripheral?.identifier.uuidString {
-                        ImmurokSecurity.shared.saveVerifiedDevice(uuid: uuid)
-                    }
-                    Task { @MainActor in LogManager.shared.log("Device verified") }
-                } else {
-                    NSLog("BLEManager: Challenge verification FAILED — HMAC mismatch")
-                    self.isDeviceVerified = false
-                    ImmurokSecurity.shared.clearVerifiedDevice()
-                    Task { @MainActor in LogManager.shared.log("Verify failed: HMAC mismatch") }
-                }
-            } else if let data = response, data.count >= 2, data[0] == ImmurokCommand.challenge.rawValue, data[1] == 0xFF {
-                NSLog("BLEManager: Device reports not paired")
-                self.isDeviceVerified = false
-                ImmurokSecurity.shared.clearVerifiedDevice()
-                Task { @MainActor in LogManager.shared.log("Verify failed: device not paired") }
-            } else {
-                NSLog("BLEManager: Challenge timeout or invalid response")
-                self.isDeviceVerified = false
-                Task { @MainActor in LogManager.shared.log("Verify failed: timeout") }
+        for service in device.services ?? [] {
+            switch service.uuid {
+            case OTA_SERVICE_UUID: device.discoverCharacteristics([OTA_CHAR_UUID], for: service)
+            case DEVICE_INFO_SERVICE_UUID: device.discoverCharacteristics([FIRMWARE_REV_CHAR_UUID], for: service)
+            case BATTERY_SERVICE_UUID: device.discoverCharacteristics([BATTERY_LEVEL_CHAR_UUID], for: service)
+            default: break
             }
-
-            self.testEventTap?(.connected(name))
-            self.onDeviceConnected?(name)
         }
+        Task { @MainActor in LogManager.shared.log("GATT ready: \(name)") }
+        testEventTap?(.connected(name))
+        onDeviceConnected?(name)
+    }
+
+    func peripheralDidUpdateName(_ peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral, case .connected(let previous) = deviceState else { return }
+        let name = DeviceReconnectPolicy.displayName(peripheral.name)
+        guard name != previous else { return }
+        deviceState = .connected(name: name)
+        onDeviceNameChanged?(name)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard peripheral === self.peripheral, let characteristics = service.characteristics else { return }
+        guard peripheral === self.peripheral else { return }
+        if service.uuid == IMMUROK_SERVICE_UUID {
+            guard deviceState == .connecting, !verifyingCandidate else { return }
+        } else if !deviceState.isConnected { return }
+        guard error == nil, let characteristics = service.characteristics else {
+            if service.uuid == IMMUROK_SERVICE_UUID { discardCandidate(peripheral) }
+            return
+        }
 
         for char in characteristics {
             if char.uuid == IMMUROK_CMD_CHAR_UUID {
@@ -2289,9 +2532,9 @@ extension BLEManager: CBPeripheralDelegate {
             }
         }
 
-        guard service.uuid == IMMUROK_SERVICE_UUID, !deviceState.isConnected else { return }
+        guard service.uuid == IMMUROK_SERVICE_UUID else { return }
         guard cmdCharacteristic != nil, let rsp = rspCharacteristic, rsp.properties.contains(.notify) else {
-            centralManager.cancelPeripheralConnection(peripheral)
+            discardCandidate(peripheral)
             return
         }
         peripheral.setNotifyValue(true, for: rsp)
@@ -2301,28 +2544,23 @@ extension BLEManager: CBPeripheralDelegate {
         guard peripheral === self.peripheral, characteristic === rspCharacteristic else { return }
         guard error == nil, characteristic.isNotifying else {
             NSLog("BLEManager: Response notifications unavailable; reconnecting")
-            // Reuse the disconnect path to fail pending operations and resubscribe.
-            centralManager.cancelPeripheralConnection(peripheral)
+            if deviceState.isConnected { centralManager.cancelPeripheralConnection(peripheral) }
+            else { discardCandidate(peripheral) }
             return
         }
-        guard !deviceState.isConnected else { return }
-        stopReconnectTimer()
-        connectingStartTime = nil
-        let name = peripheral.name ?? "immurok"
-        deviceState = .connected(name: name)
-
-        NSLog("BLEManager: Ready - %@", name)
-        Task { @MainActor in LogManager.shared.log("GATT ready: \(name)") }
-        performChallengeVerification(name: name)
+        guard deviceState == .connecting, !verifyingCandidate else { return }
+        verifyCandidate(peripheral)
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral else { return }
         let cb = otaWriteReadyCallback
         otaWriteReadyCallback = nil
         cb?(true)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         if characteristic.uuid == OTA_CHAR_UUID {
             // otaWriteOnly: write-only mode (no read), signal completion immediately
             if let cb = otaWriteReadyCallback {
@@ -2350,6 +2588,7 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
+        guard characteristic === cmdCharacteristic else { return }
         if let error = error {
             NSLog("BLEManager: Write error: %@", error.localizedDescription)
             if let cb = responseCallback {
@@ -2364,6 +2603,7 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === self.peripheral else { return }
         // Handle Firmware Revision read
         if characteristic.uuid == FIRMWARE_REV_CHAR_UUID {
             if let data = characteristic.value, let version = String(data: data, encoding: .utf8) {
@@ -2400,7 +2640,13 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
-        guard peripheral === self.peripheral, characteristic === rspCharacteristic else { return }
+        guard characteristic === rspCharacteristic else { return }
+        if !deviceState.isConnected {
+            // Before selection only the challenge can own a response.
+            guard verifyingCandidate, currentCommand == .challenge else { return }
+            if let data = characteristic.value, error == nil, !data.isEmpty,
+               data.first != ImmurokCommand.challenge.rawValue, data != Data([0xFD]) { return }
+        }
         testEventTap?(.rx(characteristic.value ?? Data()))
         guard error == nil, let data = characteristic.value, data.count >= 1 else {
             NSLog("BLEManager: didUpdateValueFor - empty data")
@@ -2414,8 +2660,12 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
+        // Revoke has a distinct two-byte ACK. Earlier responses cannot
+        // fulfill the next request, even when a previous touch arrives late.
+        if responseCallback != nil, currentCommand == .authRevoke || currentCommand == .gateCancel,
+           !Revocation.accepts(data, modern: currentCommand == .authRevoke) { return }
         let rxHex = BLELogRedaction.rx(data, inFlight: responseCallback != nil ? currentCommand?.rawValue : nil,
-                                       gateDataPending: pendingGateDataCompletion != nil)
+                                       gateDataPending: pendingGate?.command == .keyOTPGet)
         NSLog("BLEManager: didUpdateValueFor - data[%d]: %@, hasCallback=%d",
               data.count, rxHex, responseCallback != nil ? 1 : 0)
         Task { @MainActor in LogManager.shared.log("RX [\(rxHex)] (\(data.count)B)") }
@@ -2509,6 +2759,7 @@ extension BLEManager: CBPeripheralDelegate {
         // ignore (screen already locked) or execute (screen unlocked).
         // 指纹诊断上报。只在调试页开着时认，免得和别的应答撞格式。
         if fpDiagActive, let event = FingerprintDiagEvent(data) {
+            legacyTouch.record()
             Task { @MainActor in
                 LogManager.shared.log("FP diag: outcome=\(event.outcome.rawValue) ack=0x\(String(format: "%02x", event.ack)) "
                                       + "slot=\(event.slot) score=\(event.score) ms=\(event.elapsedMs)")
@@ -2519,15 +2770,15 @@ extension BLEManager: CBPeripheralDelegate {
             return
         }
 
-        if data[0] == 0x23 && data.count == 1 && fpDiagActive {
-            Task { @MainActor in LogManager.shared.log("FP diag: long press (lock suppressed)") }
-            DispatchQueue.main.async { [weak self] in
-                self?.onDiagLongPress?()
-            }
-            return
-        }
-
         if data[0] == 0x23 && data.count == 1 {
+            legacyTouch.record()
+            if fpDiagActive {
+                Task { @MainActor in LogManager.shared.log("FP diag: long press (lock suppressed)") }
+                DispatchQueue.main.async { [weak self] in
+                    self?.onDiagLongPress?()
+                }
+                return
+            }
             NSLog("BLEManager: Lock request (long-press) received")
             Task { @MainActor in LogManager.shared.log("Lock request received (long press)") }
             DispatchQueue.main.async { [weak self] in
@@ -2542,6 +2793,12 @@ extension BLEManager: CBPeripheralDelegate {
             let (pageId, valid) = ImmurokSecurity.shared.verifyFingerprintMatch(data: data)
 
             if valid {
+                legacyTouch.record()
+                if authStarting || fingerprintResultCompletion != nil || isCleaningUpAuthorization ||
+                    DeviceActivityCoordinator.shared.currentActivity != nil {
+                    sendAck()
+                    return
+                }
                 NSLog("BLEManager: FP match verified - page_id=%d", pageId)
                 Task { @MainActor in LogManager.shared.log("FP match verified OK id=\(pageId)") }
 
@@ -2559,7 +2816,7 @@ extension BLEManager: CBPeripheralDelegate {
         }
 
         // Check for fingerprint gate result with data (OTP_GET returns [OK][6B code])
-        if let dataCompletion = pendingGateDataCompletion, responseCallback == nil {
+        if let gate = pendingGate, gate.command == .keyOTPGet, responseCallback == nil {
             if data[0] == 0x11 && data.count == 4 {
                 // Fall through to enrollment status handler below
             } else if data.count == 1 && data[0] == ImmurokStatus.errFpNotMatch.rawValue {
@@ -2578,20 +2835,24 @@ extension BLEManager: CBPeripheralDelegate {
                 // 0x00 (+data) = success; 0x06 / anything else = terminal failure.
                 let success = data[0] == ImmurokStatus.ok.rawValue
                 NSLog("BLEManager: FP gate data result: 0x%02x (%@)", data[0], success ? "OK" : "failed")
-                pendingGateDataCompletion = nil
-                releaseGateHold { dataCompletion(success ? data : nil) }
+                pendingGate = nil
+                releaseGateHold { gate.resolve(success ? data : nil, current: DeviceActivityCoordinator.shared.currentToken) }
                 return
             }
         }
 
         // Check for fingerprint gate result (after WAIT_FP for delete/enroll/setPassword)
         // Device executes cached command after FP match and sends result notification
-        if let gateCompletion = pendingGateCompletion, responseCallback == nil {
+        if let gate = pendingGate, gate.command != .keyOTPGet, responseCallback == nil {
             // Enrollment status (0x11, 4 bytes) should fall through to enrollment handler
             if data[0] == 0x11 && data.count == 4 {
                 // Fall through to enrollment status handler below
             } else if data[0] == 0x10 {
                 // FP approved, operation in progress — reset gate timeout for ECDSA
+                if gate.awaitingTouch {
+                    legacyTouch.record()
+                    pendingGate?.awaitingTouch = false
+                }
                 NSLog("BLEManager: FP gate: fingerprint approved, resetting timeout for operation")
                 // Cancel old gate timeout and start a 15s operation timeout
                 // (ECDSA ~2s + param update wait up to 10s + margin)
@@ -2599,10 +2860,10 @@ extension BLEManager: CBPeripheralDelegate {
                 let myGen = gateGeneration
                 queue.asyncAfter(deadline: .now() + 15.0) { [weak self] in
                     guard let self = self, self.gateGeneration == myGen else { return }
-                    if let cb = self.pendingGateCompletion {
+                    if let gate = self.pendingGate {
                         NSLog("BLEManager: FP gate operation timeout (post-approve)")
-                        self.pendingGateCompletion = nil
-                        self.releaseGateHold { cb(false) }
+                        self.pendingGate = nil
+                        self.releaseGateHold { gate.reply(nil) }
                     }
                 }
                 onFingerprintGateApproved?()
@@ -2614,8 +2875,8 @@ extension BLEManager: CBPeripheralDelegate {
                 onFingerprintAttemptFailed?(remaining)
                 if fpFailureCount >= 3 {
                     NSLog("BLEManager: FP gate: max failures reached, denying")
-                    pendingGateCompletion = nil
-                    releaseGateHold { gateCompletion(false) }
+                    pendingGate = nil
+                    releaseGateHold { gate.reply(nil) }
                 }
                 return
             } else {
@@ -2630,8 +2891,8 @@ extension BLEManager: CBPeripheralDelegate {
                         LogManager.shared.log("签名被拒：BLE 链路参数不足(设备 0xE1)——多为刚重连时 macOS 压低了 supervision timeout。约 30 秒后重试即可 (agent refused operation, please try again ~30s later)")
                     }
                 }
-                pendingGateCompletion = nil
-                releaseGateHold { gateCompletion(success) }
+                pendingGate = nil
+                releaseGateHold { gate.resolve(success ? data : nil, current: DeviceActivityCoordinator.shared.currentToken) }
                 return
             }
         }
@@ -2641,18 +2902,7 @@ extension BLEManager: CBPeripheralDelegate {
         if data.count == 1 && data[0] == ImmurokStatus.ok.rawValue && responseCallback == nil {
             NSLog("BLEManager: Received AUTH_OK notification")
             Task { @MainActor in LogManager.shared.log("AUTH passed") }
-            // Release queue hold (taken when AUTH_REQUEST returned WAIT_FP)
-            // so a queued command (e.g. battery refresh) can run.
-            // fingerprintResultCompletion is fired via onUnlockResult on the
-            // main thread — must NOT clear it here or the user callback
-            // never fires (regression: 1.11 broke active FP verification by
-            // clearing it pre-emptively).
-            if fingerprintResultCompletion != nil {
-                releaseAuthHold()
-            }
-            DispatchQueue.main.async { [weak self] in
-                self?.onUnlockResult?(true)
-            }
+            finishAuth(.approved)
             return
         }
 
@@ -2665,12 +2915,7 @@ extension BLEManager: CBPeripheralDelegate {
             onFingerprintAttemptFailed?(remaining)
             if fpFailureCount >= 3 {
                 NSLog("BLEManager: AUTH: max failures reached, denying")
-                if fingerprintResultCompletion != nil {
-                    releaseAuthHold()
-                }
-                DispatchQueue.main.async { [weak self] in
-                    self?.onUnlockResult?(false)
-                }
+                finishAuth(.denied)
             }
             return
         }
@@ -2683,11 +2928,7 @@ extension BLEManager: CBPeripheralDelegate {
         // already stopped blinking).
         if data.count == 1 && data[0] == ImmurokStatus.errTimeout.rawValue
             && responseCallback == nil && fingerprintResultCompletion != nil {
-            NSLog("BLEManager: AUTH terminal failure (device ended gate)")
-            releaseAuthHold()
-            DispatchQueue.main.async { [weak self] in
-                self?.onUnlockResult?(false)
-            }
+            finishAuth(fpFailureCount >= 2 ? .denied : .timedOut)
             return
         }
 
@@ -2698,6 +2939,7 @@ extension BLEManager: CBPeripheralDelegate {
             let status = data[1]
             let current = Int(data[2])
             let total = Int(data[3])
+            if status != 0 { legacyTouch.record() }
             NSLog("BLEManager: Enrollment status: %d, progress: %d/%d", status, current, total)
 
             // If a pending responseCallback IS waiting for ENROLL_START's
@@ -2738,6 +2980,10 @@ extension BLEManager: CBPeripheralDelegate {
             }
 
             // 失败帧的 current 字节是原因码（固件 1.8.9+），只有 0xFF 帧带。
+            if (event == .complete || event == .failed),
+               currentCommand != .enrollCancel, currentCommand != .gateCancel {
+                finishEnrollment()
+            }
             let reported = event == .failed
                 ? EnrollFailReason.fromFrame(status: status, byte2: current) : current
 
@@ -2757,6 +3003,13 @@ extension BLEManager: CBPeripheralDelegate {
             commandInFlight = false
             currentCommand = nil
             callback(data)
+            // A client can leave before WAIT_FP arrives. Cancel the newly
+            // armed gate before draining any queued traffic.
+            if let gate = pendingGate,
+               gate.owner == cancelledOwner || gate.owner != DeviceActivityCoordinator.shared.currentToken {
+                cancelPendingGate()
+                return
+            }
             // If the callback armed an FP gate (KEY_SIGN/KEY_GENERATE/
             // KEY_OTP_GET/AUTH_REQUEST got WAIT_FP back), keep the queue
             // held until the gate completes — otherwise a queued command
@@ -2765,10 +3018,8 @@ extension BLEManager: CBPeripheralDelegate {
             // gate/auth notifications (0x10 approve / 0x07 wrong-finger /
             // OK-result) get misrouted to that command's callback.
             // Released by releaseGateHold() at gate-completion sites and by
-            // releaseAuthHoldIfNeeded() at AUTH_OK/FAIL/timeout sites.
-            if pendingGateCompletion != nil
-                || pendingGateDataCompletion != nil
-                || fingerprintResultCompletion != nil {
+            // finishAuth() at AUTH_OK/FAIL/timeout sites.
+            if pendingGate != nil || fingerprintResultCompletion != nil {
                 commandInFlight = true
             }
             // If callback chained a new command, commandInFlight is already true again.

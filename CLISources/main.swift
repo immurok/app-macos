@@ -1,3 +1,4 @@
+import ApprovalKit
 /*
  * imk - immurok CLI key injection tool
  *
@@ -164,6 +165,7 @@ func cmdGet(_ args: [String]) -> Int32 {
 func cmdRun(_ args: [String]) -> Int32 {
     var envFiles: [String] = []
     var isAgent = false
+    var allowSudo = false
     var cmdArgs: [String] = []
     var parsingFlags = true
 
@@ -188,12 +190,20 @@ func cmdRun(_ args: [String]) -> Int32 {
                 envFiles.append(val)
                 i += 1
                 continue
+            } else if args[i] == "--allow-sudo" {
+                allowSudo = true
+                i += 1
+                continue
             } else if args[i] == "--agent" {
                 isAgent = true
                 i += 1
                 continue
+            } else if args[i].hasPrefix("-") {
+                stderr("imk: unknown run option. Use -- before the command.")
+                return 64
             }
         }
+        parsingFlags = false
         cmdArgs.append(args[i])
         i += 1
     }
@@ -203,64 +213,48 @@ func cmdRun(_ args: [String]) -> Int32 {
         return 1
     }
 
-    // Pre-flight: bail before AgentApproval if the wrapped command would need
-    // SSH but no key is configured on the device. Otherwise the subprocess
-    // (git push / ssh / scp / rsync) silently falls back to interactive
-    // password auth and hangs on stdin — and the user already burned a
-    // fingerprint touch on the (now useless) approval.
-    if let bail = sshPreflightFailure(cmdArgs: cmdArgs) {
-        stderr(bail)
-        return 78  // EX_CONFIG
-    }
-
-    // Agent mode: ask the App for explicit pre-execution approval BEFORE we
-    // launch anything. The overlay surfaces the wrapped command, user
-    // fingerprints → App grants approval + sets a sudo pre-auth window so
-    // any sudo inside the wrapped command auto-passes without prompting
-    // again. User clicks close (or 30s timeout) → we abort with non-zero.
-    //
-    // This covers commands that don't go through PAM at all (git pull, rm,
-    // npm install, ...), which the prior PAM-only overlay missed.
-    let cmdString = cmdArgs.joined(separator: " ")
-    if isAgent {
-        switch AgentApproval.request(command: cmdString) {
-        case .approved:
-            break
-        case .rejected:
-            stderr("imk: agent command rejected by user")
-            return 77  // EX_NOPERM
-        case .error(let msg):
-            stderr("imk: agent approval failed: \(msg)")
-            return 1
-        }
-        // Marker is defense-in-depth: if the 10 s sudo pre-auth window
-        // expires mid-command and a late sudo arrives, the App-side caller
-        // classifier still recognises this as agent-initiated.
-        AgentMarker.write(command: cmdString)
-    }
-    defer { if isAgent { AgentMarker.remove() } }
-
-    // Build environment: start with current process env
+    guard !allowSudo || isAgent else { stderr("--allow-sudo requires --agent"); return 64 }
     var env = ProcessInfo.processInfo.environment
-
-    // Load .env files (later files override earlier ones)
-    for envFile in envFiles {
-        do {
-            let pairs = try EnvScanner.parseEnvFile(at: envFile)
+    var agentInput = AgentInput()
+    var control: Int32 = -1
+    defer { if control >= 0 { close(control) } }
+    do {
+        if isAgent {
+            guard !userHomeDirectory.isEmpty else { throw CLIError.serverError("Missing account directory") }
+            env = AgentInput.cleanEnvironment(env)
+            cmdArgs[0] = try AgentInput.resolve(cmdArgs[0])
+        }
+        var files: [(path: String, pairs: [(key: String, value: String)])] = []
+        for file in envFiles {
+            let pairs = try EnvScanner.parseEnvFile(at: file)
+            files.append((file, pairs))
             for (key, value) in pairs {
+                if isAgent && AgentInput.reserved(key) { throw CLIError.serverError("Restricted environment variable: \(key)") }
                 env[key] = value
             }
-        } catch {
-            stderr("Error loading \(envFile): \(error)")
-            return 1
         }
-    }
-
-    // Resolve all imk:// references
-    do {
+        let refs = env.filter { $0.value.hasPrefix("imk://") }
+        guard refs.values.allSatisfy(AgentApprovalBody.validReference) else { throw CLIError.serverError("Invalid secret reference") }
+        if isAgent {
+            agentInput = try AgentInput.capture(arguments: cmdArgs, envFiles: files, environment: env)
+        }
+        // No helper process or preflight. A verified wrapper has exactly one
+        // command child, and a manual launch without secrets never connects.
+        if isAgent || refs.values.contains(where: { !$0.hasPrefix("imk://ssh/") }) {
+            let approval = try AgentApproval.request(AgentApprovalBody(agent: isAgent, argv: cmdArgs,
+                allowSudo: allowSudo, references: refs, inputs: agentInput.shown))
+            control = approval.fd
+            if isAgent { env["SSH_AUTH_SOCK"] = approval.sshSocket }
+        }
         try EnvScanner.resolveReferences(&env)
+    } catch let error as AgentInput.Refusal {
+        stderr("imk: \(error.message)")
+        return error.exitCode
+    } catch ApprovalWire.Failure.tooLarge {
+        stderr("imk: approval exceeds 64 KiB")
+        return 65
     } catch {
-        stderr("Error: \(error)")
+        stderr("imk: \(error). Check that imk and the app are from the same signed release.")
         return 1
     }
 
@@ -276,7 +270,7 @@ func cmdRun(_ args: [String]) -> Int32 {
     // process group — i.e. in the terminal's foreground group — so signals
     // and tty reads behave exactly as they would without the wrapper.
     var childPid: pid_t = 0
-    let argvStrings = ["/usr/bin/env"] + cmdArgs
+    let argvStrings = isAgent ? cmdArgs : ["/usr/bin/env"] + cmdArgs
     var argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
     argv.append(nil)
     var envp: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") }
@@ -288,13 +282,27 @@ func cmdRun(_ args: [String]) -> Int32 {
 
     // Install the no-op handlers BEFORE spawning, so a Ctrl+C landing in the
     // window between spawn and waitpid can't kill us before we've reaped the
-    // child and removed its agent marker. A handler (unlike SIG_IGN) is reset
+    // child and closed its control connection. A handler (unlike SIG_IGN) is reset
     // to SIG_DFL by exec, so the child still dies on Ctrl+C normally.
     for sig in [SIGINT, SIGTERM] {
         signal(sig, { _ in })
     }
 
-    let spawnResult = posix_spawn(&childPid, "/usr/bin/env", nil, nil, argv, envp)
+    guard argv.dropLast().allSatisfy({ $0 != nil }), envp.dropLast().allSatisfy({ $0 != nil }) else { return 1 }
+    if control >= 0 {
+        guard ApprovalWire.idle(control), (try? verifyPeer(fd: control, requirement: immurokAppRequirement)) != nil else {
+            stderr("imk: approval session ended")
+            return 77
+        }
+        if !isAgent { close(control); control = -1 }
+    }
+    guard !isAgent || agentInput.scriptsUnchanged(arguments: cmdArgs) else {
+        stderr("imk: executable or script changed after review")
+        return 65
+    }
+    let spawnResult = isAgent
+        ? agentInput.spawn(&childPid, executable: cmdArgs[0], argv: argv, envp: envp)
+        : posix_spawn(&childPid, "/usr/bin/env", nil, nil, argv, envp)
     guard spawnResult == 0 else {
         stderr("Failed to run \(cmdArgs[0]): \(String(cString: strerror(spawnResult)))")
         return 1
@@ -319,7 +327,7 @@ func cmdRun(_ args: [String]) -> Int32 {
     // command had not been wrapped at all.
     if _WSTATUS(status) != 0 {
         let sig = _WSTATUS(status)
-        if isAgent { AgentMarker.remove() }  // `defer` never runs once we re-raise
+        if control >= 0 { close(control); control = -1 }
         signal(sig, SIG_DFL)
         raise(sig)
     }
@@ -362,89 +370,6 @@ func stderr(_ msg: String) {
     FileHandle.standardError.write(Data((msg + "\n").utf8))
 }
 
-/// Returns an error message if the wrapped command would need an SSH key on
-/// the device but none is configured; nil if the check passes (or doesn't apply).
-///
-/// Why: `git push` / `ssh` / `scp` / `rsync` quietly fall back to interactive
-/// password auth when the SSH agent has no usable identity. The terminal then
-/// blocks on stdin and looks like a hang — and in --agent mode the user has
-/// already burned a fingerprint touch on the (now useless) approval.
-///
-/// Conservative scope: only blocks when we're confident SSH is actually
-/// needed. For `git`, that means the resolved remote URL is `git@host:` or
-/// `ssh://`; HTTPS remotes go through unconditionally.
-func sshPreflightFailure(cmdArgs: [String]) -> String? {
-    guard let cmd0 = cmdArgs.first else { return nil }
-    let bin = (cmd0 as NSString).lastPathComponent
-
-    let strictlyNeedsSSH = ["ssh", "scp", "sftp", "rsync"].contains(bin)
-    let mightNeedSSH = (bin == "git" && cmdArgs.count > 1
-                        && ["push", "pull", "fetch", "clone", "ls-remote"].contains(cmdArgs[1]))
-
-    guard strictlyNeedsSSH || mightNeedSSH else { return nil }
-
-    // For git: only flag if the remote is SSH-style. HTTPS users don't need
-    // the device's SSH key.
-    if mightNeedSSH && !strictlyNeedsSSH {
-        // `git X` where X is push/pull/fetch — second positional after that
-        // is usually the remote name (defaults to "origin"). For `git clone`
-        // the URL is the second arg directly; we just rely on its prefix.
-        var remoteURL = ""
-        if cmdArgs[1] == "clone" {
-            // `git clone <url> [dir]`
-            if cmdArgs.count >= 3 { remoteURL = cmdArgs[2] }
-        } else {
-            // `git push|pull|fetch [remote] ...` — assume positional remote
-            // before any flag, default origin.
-            let remoteName = (cmdArgs.count > 2 && !cmdArgs[2].hasPrefix("-"))
-                             ? cmdArgs[2] : "origin"
-            remoteURL = runShellCapture("git", "remote", "get-url", remoteName) ?? ""
-        }
-        let isSSH = remoteURL.hasPrefix("git@")
-                    || remoteURL.hasPrefix("ssh://")
-                    || remoteURL.hasPrefix("git+ssh://")
-        if !isSSH { return nil }
-    }
-
-    // Query the App's SSH key cache. If the app isn't running we can't tell —
-    // let the command run (it'll fail naturally).
-    let resp: String
-    do {
-        resp = try CLIClient.send("LIST:ssh")
-    } catch {
-        return nil
-    }
-    let firstLine = resp.split(separator: "\n").first.map(String.init) ?? ""
-    guard firstLine.hasPrefix("OK:") else { return nil }
-    let countStr = firstLine.dropFirst(3)
-    guard let count = Int(countStr), count == 0 else { return nil }
-
-    return """
-    imk: \(bin) needs an SSH key but none is configured on the device.
-         Configure via the immurok app → Settings → SSH keys, then retry.
-         (Run without `imk run --agent` if this command shouldn't use the device.)
-    """
-}
-
-/// Run a shell command, return trimmed stdout on success, nil on failure.
-private func runShellCapture(_ args: String...) -> String? {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    p.arguments = args
-    let outPipe = Pipe()
-    p.standardOutput = outPipe
-    p.standardError = Pipe()
-    do {
-        try p.run()
-        p.waitUntilExit()
-    } catch {
-        return nil
-    }
-    guard p.terminationStatus == 0 else { return nil }
-    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-}
-
 func printUsage() {
     stderr("""
     Usage: imk <command> [options]
@@ -452,12 +377,17 @@ func printUsage() {
     Commands:
       list <ssh|otp|api>               List key names
       get imk://category/name          Output secret value to stdout
-      run [opts] -- CMD                Inject secrets / mark as agent
+      run [opts] -- CMD                Resolve secrets or request approval
                                        opts: --env-file FILE
                                              --agent   (AI agent run: show
                                                         the auth overlay and
                                                         wait for a touch
                                                         before launching CMD)
+                                             --allow-sudo (agent only, one scoped sudo within 10s)
+                                       Agent pipes deliver EOF. Use < file for reviewed input.
+                                       Agent mode uses a minimal environment and fixed PATH.
+                                       Separate tasks need separate touches. Path scripts are
+                                       rechecked at launch. Imports and later changes are not covered.
       pam-key install|remove|status    Copy the app's PAM channel key to
                                        /etc/immurok/pam (install/remove
                                        need sudo). install verifies the

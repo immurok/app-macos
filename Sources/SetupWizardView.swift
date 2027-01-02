@@ -102,8 +102,8 @@ struct SetupWizardView: View {
         .sheet(isPresented: $fpViewModel.isEnrolling) {
             EnrollmentSheet(viewModel: fpViewModel)
         }
-        .sheet(isPresented: $fpViewModel.gateController.isPresented) {
-            FingerprintGateSheet(controller: fpViewModel.gateController)
+        .sheet(item: fpViewModel.gateController.sheetItem) { presentation in
+            FingerprintGateSheet(controller: fpViewModel.gateController, presentation: presentation)
         }
         // 配对分步引导：设置页早就用上了（PairingGuideView 注释里描述的
         // 「一行小字读不出两步」正是本向导原来的样子），新用户唯一入口
@@ -401,6 +401,10 @@ struct SetupWizardView: View {
                         ProgressView().controlSize(.small)
                         Text("wizard.connect.searching".localized)
                             .foregroundColor(.secondary)
+                        Button("device.retry.connection".localized) {
+                            viewModel.retryDeviceConnection()
+                        }
+                        .controlSize(.small)
                     }
                 }
             }

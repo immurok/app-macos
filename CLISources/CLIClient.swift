@@ -1,3 +1,4 @@
+import ApprovalKit
 /*
  * CLIClient.swift - Unix socket client for communicating with immurok App
  *
@@ -6,15 +7,31 @@
 
 import Foundation
 
+/// From the user database. HOME belongs to the caller, who could point it at a socket of their own.
+let userHomeDirectory = LocalSocket.home ?? ""
+
 struct CLIClient {
     static let socketPath: String = {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return "\(home)/.immurok/cli.sock"
+        return "\(userHomeDirectory)/.immurok/cli.sock"
     }()
 
     /// Send a command and return the raw response string
     static func send(_ command: String) throws -> String {
-        try send(command, socketPath: socketPath)
+        guard !userHomeDirectory.isEmpty else { throw CLIError.connectionFailed("Missing account directory") }
+        guard command.hasPrefix("GET:") else { return try send(command, socketPath: socketPath) }
+        guard !command.utf8.contains(0), !command.contains(where: \.isNewline) else { throw CLIError.serverError("Invalid key") }
+        let fd = try connectSocket(socketPath)
+        defer { close(fd) }
+        let peer = try verifyPeer(fd: fd, requirement: immurokAppRequirement)
+        guard ApprovalWire.idle(fd) else { throw ApprovalWire.Failure.invalid }
+        let id = UUID().uuidString
+        try ApprovalWire.sendBytes(Array("GET2:\(id):\(command.dropFirst(4))".utf8) + [0], to: fd)
+        let reply = try ApprovalWire.receive(fd, timeout: 45)
+        guard try verifyPeer(fd: fd, requirement: immurokAppRequirement) == peer,
+              let string = String(data: reply, encoding: .utf8), string.hasPrefix(id + ":") else {
+            throw CLIError.emptyResponse
+        }
+        return String(string.dropFirst(id.count + 1))
     }
 
     /// `imk pam-key install` 以 root 运行时，要连的是目标用户家目录下的 socket，不是 root 自己的。
@@ -36,20 +53,25 @@ struct CLIClient {
 
     /// 连上 socketPath，返回已连接的 fd（调用方负责 close）。
     static func connectSocket(_ socketPath: String) throws -> Int32 {
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = try LocalSocket.address(socketPath)
+        var fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        if fd >= 0 && fd <= STDERR_FILENO {
+            let reserved = fcntl(fd, F_DUPFD_CLOEXEC, 3)
+            close(fd)
+            fd = reserved
+        }
         guard fd >= 0 else {
             throw CLIError.connectionFailed("Cannot create socket")
         }
 
-        // Connect
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        socketPath.withCString { ptr in
-            withUnsafeMutablePointer(to: &addr.sun_path) { pathPtr in
-                _ = strcpy(pathPtr.withMemoryRebound(to: CChar.self, capacity: 104) { $0 }, ptr)
-            }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(fd, F_SETNOSIGPIPE, 1) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            close(fd)
+            throw CLIError.connectionFailed("Cannot configure socket")
         }
-
+        // Connect
         let connectResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
                 Foundation.connect(fd, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_un>.size))

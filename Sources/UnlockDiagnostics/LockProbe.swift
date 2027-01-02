@@ -14,7 +14,22 @@ struct LockProbe {
         return (session?["CGSSessionScreenIsLocked"] ?? session?["ScreenIsLocked"]) as? Bool
     }
 
-    static func environment() -> String {
+    // Resolve the macOS 27.3 SDK constant at runtime for builds using older SDKs.
+    // An unknown option could silently fall back to generic AX trust.
+    private static let targetKey: String? = {
+        guard #available(macOS 27.3, *), let handle = dlopen(nil, RTLD_LAZY) else { return nil }
+        defer { dlclose(handle) }
+        guard let symbol = dlsym(handle, "kAXTrustedCheckOptionTargetBundleIdentifier"),
+              let key = symbol.load(as: Unmanaged<CFString>?.self) else { return nil }
+        return key.takeUnretainedValue() as String
+    }()
+
+    static func targetAccess(_ app: NSRunningApplication) -> Bool? {
+        guard let targetKey, let id = app.bundleIdentifier, trusted(app) else { return nil }
+        return AXIsProcessTrustedWithOptions([targetKey: id] as CFDictionary)
+    }
+
+    static func environment(_ access: UnlockAccess) -> String {
         var size = 0
         var model = "unknown"
         if sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0 {
@@ -33,7 +48,8 @@ struct LockProbe {
             let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
             if id.hasPrefix("com.apple.keylayout.") { keyboard = id }
         }
-        return "\(ProcessInfo.processInfo.operatingSystemVersionString) model=\(model) app=\(app) fw=\(fw) displays=\(NSScreen.screens.count) external=\(external) keyboard=\(keyboard) AX=\(AXIsProcessTrusted()) post=\(CGPreflightPostEventAccess())"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(ProcessInfo.processInfo.operatingSystemVersionString) model=\(model) app=\(app) build=\(build) fw=\(fw) displays=\(NSScreen.screens.count) external=\(external) keyboard=\(keyboard) AX=\(access.ax) post=\(access.post)"
     }
 
     let front = NSWorkspace.shared.frontmostApplication
@@ -96,20 +112,24 @@ struct LockProbe {
 
     // A hidden field can be probed with a harmless marker only. Never infer
     // password focus from a bundle identifier or from window visibility.
-    func rejection(password: Bool, activate: Bool) -> String? {
+    func rejection(trial: UnlockTrial, activate: Bool) -> String? {
+        let password = trial.usesPassword
         guard let front, Self.trusted(front) else { return "unverified front process" }
         let pid = front.processIdentifier
         if activate && front.bundleIdentifier == Self.psso { return "activation did not persist" }
         if windows[pid] == nil {
             // Some authentication agents use a host window. Only a harmless
             // marker is allowed in that case, with a verified lock window.
-            guard !password, windows.keys.contains(where: { id in
+            guard !password, trial != .scopedMarker, windows.keys.contains(where: { id in
                 guard let app = NSRunningApplication(processIdentifier: id) else { return false }
                 return app.bundleIdentifier == Self.login && Self.trusted(app)
             }) else { return "no visible window owned by target" }
         }
-        guard AXIsProcessTrusted() else { return "accessibility unavailable" }
-        guard CGPreflightPostEventAccess() else { return "event posting unavailable" }
+        let access = UnlockAccess.current
+        if let blocker = access.blocker(for: trial) { return blocker }
+        if trial == .scopedMarker, let blocker = access.scopedMarkerBlocker(targetAX: Self.targetAccess(front)) {
+            return blocker
+        }
         guard UnlockPlan.focusAllowsInput(password: password, front: pid, active: active, owner: owner, secure: secure)
         else { return password && !secure ? "secure field unavailable" : "AX owner mismatch" }
         guard Self.locked == true, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid

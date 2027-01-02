@@ -1,3 +1,4 @@
+import ApprovalKit
 import AppKit
 import SwiftUI
 import Combine
@@ -18,15 +19,7 @@ final class AuthRequestOverlay {
     private var panel: NSPanel?
     private let state = AuthRequestState()
     private var dismissTimer: Timer?
-    /// The app that was frontmost when the overlay appeared (typically the
-    /// user's terminal). We re-activate it on dismiss so keystrokes flow back
-    /// to it without the user having to click around.
-    private weak var prevFrontApp: NSRunningApplication?
-
-    /// Set per `show()` call. Reject = the caller wants the underlying
-    /// command (e.g. sudo) to die outright. There is no separate "cancel"
-    /// path — timeout is folded into reject so behavior is uniformly
-    /// "the user said no".
+    /// A manual PAM dismissal falls back to password authentication.
     var onReject: (() -> Void)?
 
     /// UserDefaults key + default for the prompt sound. Empty string = silent.
@@ -43,6 +36,9 @@ final class AuthRequestOverlay {
         user: String,
         service: String,
         command: String? = nil,
+        inputs: [AgentApprovalBody.Input] = [],
+        sshKeys: [String] = [],
+        chooseKey: ((Int) -> Void)? = nil,
         kind: AuthRequestKind = .commandRun,
         timeout: TimeInterval = 30.0,
         onReject: (() -> Void)? = nil
@@ -54,14 +50,18 @@ final class AuthRequestOverlay {
         dismissTimer = nil
         state.user = user
         state.service = service
-        state.command = command
+        state.arm = nil
+        state.command = command.map(Self.visible)
+        state.inputs = inputs.map { .init(title: Self.visible($0.title), content: Self.visible($0.content)) }
+        state.sshKeys = sshKeys.map(Self.visible)
+        state.selectedKey = sshKeys.count > 1 ? -1 : 0
+        state.chooseKey = chooseKey
         state.kind = kind
         state.timeout = timeout
-        state.startedAt = Date()
+        state.startedAt = ProcessInfo.processInfo.systemUptime
         state.status = .waiting
         self.onReject = onReject
 
-        prevFrontApp = NSWorkspace.shared.frontmostApplication
         ensurePanel()
         resizePanelForCurrentState()
         positionPanelAtTopCenter()
@@ -69,6 +69,13 @@ final class AuthRequestOverlay {
         // The user just clicked a button in a system dialog — they are
         // looking at the screen, a beep would only be noise.
         if kind != .systemDialog { playPromptSound() }
+    }
+
+    /// Ask for an explicit start after recent fingerprint activity on legacy devices.
+    func setConfirmation(_ confirm: (() -> Void)?) {
+        state.arm = confirm
+        resizePanelForCurrentState()
+        positionPanelAtTopCenter()
     }
 
     /// Take the panel down immediately, without a terminal-state flash.
@@ -104,6 +111,9 @@ final class AuthRequestOverlay {
     }
 
     func dismiss(status: AuthRequestState.Status) {
+        onReject = nil
+        state.chooseKey = nil
+        state.arm = nil
         state.status = status
         // Brief delay so the user sees the success/failure terminal state
         // before the panel slides out.
@@ -115,6 +125,24 @@ final class AuthRequestOverlay {
                 self.hide()
             }
         }
+    }
+
+    /// Replaces characters that are invisible or reorder their neighbours (control characters,
+    /// bidi overrides, zero-width spaces) with a marker like `⟨U+202E⟩`.
+    nonisolated static func visible(_ text: String) -> String {
+        var result = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            let isPlain: Bool
+            switch scalar.properties.generalCategory {
+            case .control: isPlain = scalar == "\n" || scalar == "\t"
+            case .spaceSeparator: isPlain = scalar == " "
+            case .format, .surrogate, .privateUse, .unassigned, .lineSeparator, .paragraphSeparator: isPlain = false
+            default: isPlain = !scalar.properties.isDefaultIgnorableCodePoint && scalar != "\u{2800}"
+            }
+            if isPlain { result.append(scalar) }
+            else { result.append(contentsOf: String(format: "⟨U+%04X⟩", scalar.value).unicodeScalars) }
+        }
+        return String(result)
     }
 
     /// Decide whether a wrapped command looks like a secret read.
@@ -144,21 +172,11 @@ final class AuthRequestOverlay {
         panel?.contentView = nil
         panel = nil
         onReject = nil
-        // A system authorization dialog owns the keyboard focus (password
-        // field). Re-activating whatever app was frontmost underneath it
-        // could pull focus away from that field, so leave focus alone.
-        if state.kind == .systemDialog {
-            prevFrontApp = nil
-            return
-        }
-        // Re-activate whoever was frontmost before we showed the panel — the
-        // user's terminal in the AI-agent case. Explicit activate is more
-        // reliable than NSApp.deactivate(), which leaves AppKit to pick a
-        // successor and sometimes drops a frame's worth of keystrokes.
-        if let prev = prevFrontApp, prev.processIdentifier != getpid() {
-            prev.activate()
-        }
-        prevFrontApp = nil
+        state.command = nil
+        state.inputs = []
+        state.arm = nil
+        state.sshKeys = []
+        state.chooseKey = nil
     }
 
     private func ensurePanel() {
@@ -209,15 +227,20 @@ final class AuthRequestOverlay {
     }
 
     /// Match the panel height to the content. Without a command line we can
-    /// stay at the compact height; with a command we grow to fit two lines of
-    /// monospace + the detail row.
+    /// stay at the compact height; with a command the panel grows with the
+    /// command text up to `commandMaxHeight`, beyond that the pill scrolls.
     private func resizePanelForCurrentState() {
         guard let panel = panel else { return }
-        let hasCmd = state.command?.isEmpty == false
-        let h: CGFloat = hasCmd ? AuthRequestPanelMetrics.heightWithCommand
-                                : AuthRequestPanelMetrics.heightCompact
+        let M = AuthRequestPanelMetrics.self
+        let h: CGFloat
+        if let cmd = state.command, !cmd.isEmpty {
+            h = M.heightWithCommand + max(0, M.commandTextHeight(cmd) - 2 * M.commandLineHeight)
+                + M.inputsHeight(state.inputs)
+        } else {
+            h = M.heightCompact
+        }
         var f = panel.frame
-        f.size = NSSize(width: AuthRequestPanelMetrics.width, height: h)
+        f.size = NSSize(width: AuthRequestPanelMetrics.width, height: h + (state.sshKeys.isEmpty ? 0 : 30) + (state.arm == nil ? 0 : 32))
         panel.setFrame(f, display: true)
     }
 }
@@ -225,7 +248,47 @@ final class AuthRequestOverlay {
 enum AuthRequestPanelMetrics {
     static let width: CGFloat = 440
     static let heightCompact: CGFloat = 110
+    /// Panel height with a command of up to two lines.
     static let heightWithCommand: CGFloat = 156
+
+    static let commandFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+    /// Width the command text wraps at: panel minus paddings, icon, "$" and pill insets.
+    /// Estimated, not measured from the layout. Too small only adds blank
+    /// space, too large lets the pill scroll a bit early; nothing is ever cut off.
+    static let commandTextWidth: CGFloat = 320
+    /// The panel grows with the command up to 40 % of the height of the
+    /// smallest screen (~28 lines on a laptop), so typical commands are fully visible
+    /// without scrolling; only beyond that the pill scrolls.
+    static var commandMaxHeight: CGFloat {
+        let screenHeight = NSScreen.screens.map(\.visibleFrame.height).min() ?? 800
+        return floor(screenHeight * 0.4)
+    }
+    /// Title, spacing and pill insets around the text of one input.
+    static let inputChrome: CGFloat = 34
+
+    static func inputsHeight(_ inputs: [AgentApprovalBody.Input]) -> CGFloat {
+        let total = inputs.reduce(CGFloat(0)) { $0 + inputChrome + inputTextHeight($1.content, sharedBy: inputs.count) }
+        return min(total, commandMaxHeight * 0.8)
+    }
+
+    /// All inputs together get a third of the screen height; beyond their share they scroll.
+    static func inputTextHeight(_ text: String, sharedBy count: Int) -> CGFloat {
+        let share = floor(commandMaxHeight * 0.8 / CGFloat(max(1, count))) - inputChrome
+        return min(commandTextHeight(text), max(share, 2 * commandLineHeight))
+    }
+    static var commandLineHeight: CGFloat {
+        ceil(commandFont.ascender - commandFont.descender + commandFont.leading)
+    }
+
+    /// Height of the full command text when wrapped, capped at `commandMaxHeight`.
+    static func commandTextHeight(_ text: String) -> CGFloat {
+        let full = (text as NSString).boundingRect(
+            with: NSSize(width: commandTextWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin],
+            attributes: [.font: commandFont]
+        ).height
+        return min(max(ceil(full), commandLineHeight), commandMaxHeight)
+    }
 }
 
 @MainActor
@@ -240,10 +303,15 @@ final class AuthRequestState: ObservableObject {
 
     @Published var user: String = ""
     @Published var service: String = ""
+    @Published var sshKeys: [String] = []
+    @Published var selectedKey = 0
+    @Published var arm: (() -> Void)?
+    var chooseKey: ((Int) -> Void)?
     @Published var command: String? = nil
+    @Published var inputs: [AgentApprovalBody.Input] = []
     @Published var kind: AuthRequestKind = .commandRun
     @Published var timeout: TimeInterval = 30
-    @Published var startedAt: Date = Date()
+    @Published var startedAt = ProcessInfo.processInfo.systemUptime
     @Published var status: Status = .waiting
 }
 
@@ -260,7 +328,7 @@ private struct AuthRequestView: View {
     @ObservedObject var state: AuthRequestState
     let onReject: () -> Void
     private let timer = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
-    @State private var now = Date()
+    @State private var now = ProcessInfo.processInfo.systemUptime
 
     private var canReject: Bool {
         switch state.status {
@@ -270,11 +338,11 @@ private struct AuthRequestView: View {
     }
 
     private var remainingSeconds: Int {
-        max(0, Int(ceil(state.timeout - now.timeIntervalSince(state.startedAt))))
+        max(0, Int(ceil(state.timeout - (now - state.startedAt))))
     }
 
     private var progressFraction: Double {
-        let elapsed = now.timeIntervalSince(state.startedAt)
+        let elapsed = (now - state.startedAt)
         return max(0, min(1, 1 - elapsed / state.timeout))
     }
 
@@ -287,9 +355,43 @@ private struct AuthRequestView: View {
                 AuthIconView(status: state.status, color: iconColor, symbol: iconSymbol)
                 VStack(alignment: .leading, spacing: 0) {
                     headlineBlock
+                    if let arm = state.arm {
+                        Button("approval.arm".localized, action: arm).frame(height: 32)
+                    }
+                    if state.sshKeys.count == 1 {
+                        Text("SSH  " + state.sshKeys[0]).font(.caption).frame(height: 30)
+                    } else if state.sshKeys.count > 1 {
+                        Picker("SSH", selection: Binding(get: { state.selectedKey }, set: { index in
+                            guard index == -1 || state.sshKeys.indices.contains(index), let choose = state.chooseKey else { return }
+                            state.selectedKey = index
+                            choose(index)
+                        })) {
+                            Text("approval.chooseLater".localized).tag(-1)
+                            ForEach(state.sshKeys.indices, id: \.self) { i in Text(state.sshKeys[i]).tag(i) }
+                        }.frame(height: 30)
+                    }
                     if let cmd = state.command, !cmd.isEmpty {
-                        CommandPill(text: cmd)
+                        CommandPill(text: cmd, textHeight: AuthRequestPanelMetrics.commandTextHeight(cmd))
                             .padding(.top, 6)
+                    }
+                    if !state.inputs.isEmpty {
+                        ScrollView(.vertical) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(state.inputs.enumerated()), id: \.offset) { _, input in
+                                    Text(input.title)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(input.title)
+                                        .frame(height: 14)
+                                        .padding(.top, 7)
+                                        .padding(.bottom, 3)
+                                    CommandPill(text: input.content, prompt: nil, textHeight: AuthRequestPanelMetrics
+                                        .inputTextHeight(input.content, sharedBy: state.inputs.count))
+                                }
+                            }
+                        }
+                        .frame(height: AuthRequestPanelMetrics.inputsHeight(state.inputs))
                     }
                     Spacer(minLength: 6)
                     metaRow
@@ -340,7 +442,7 @@ private struct AuthRequestView: View {
                     )
                 )
         }
-        .onReceive(timer) { now = $0 }
+        .onReceive(timer) { _ in now = ProcessInfo.processInfo.systemUptime }
     }
 
     // MARK: - Pieces
@@ -507,24 +609,17 @@ private struct AuthIconView: View {
 
 private struct CommandPill: View {
     let text: String
+    var prompt: String? = "$"
+    let textHeight: CGFloat
 
-    /// Hard cap on what we render in the pill. SwiftUI's truncationMode is
-    /// unreliable for very long unbroken tokens, so we cap at the source.
-    /// The full string is preserved in the .help() tooltip.
-    private static let maxDisplayChars = 80
-
-    private var displayText: String {
-        guard text.count > Self.maxDisplayChars else { return text }
-        let keep = Self.maxDisplayChars - 3   // 3 chars for "..."
-        let endIdx = text.index(text.startIndex, offsetBy: keep)
-        return String(text[..<endIdx]) + "..."
-    }
+    /// The full command is always shown, never truncated: the fingerprint
+    /// touch approves exactly what the user sees. Long commands scroll.
 
     /// Highlight `imk://category/name` URIs inline so the user spots a
     /// secret access at a glance — even when nested in a wrapper command
     /// like `bash -c '... imk get imk://api/foo'`.
     private var attributedDisplayText: AttributedString {
-        let s = displayText
+        let s = text
         var result = AttributedString()
         guard let regex = try? NSRegularExpression(pattern: #"imk://[^\s]+"#) else {
             return AttributedString(s)
@@ -551,18 +646,23 @@ private struct CommandPill: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
-            Text("$")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundColor(.secondary.opacity(0.6))
-                .padding(.top, 0.5)
-            Text(attributedDisplayText)
-                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                .foregroundColor(.primary.opacity(0.92))
-                .lineLimit(2)
-                .truncationMode(.middle)
-                .help(text)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if let prompt {
+                Text(prompt)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.secondary.opacity(0.6))
+                    .padding(.top, 0.5)
+            }
+            ScrollView(.vertical) {
+                Text(attributedDisplayText)
+                    .font(Font(AuthRequestPanelMetrics.commandFont))
+                    .foregroundColor(.primary.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            // Always show the scroller when the command overflows, so "there is more" is visible.
+            .scrollIndicators(.visible)
+            .frame(height: textHeight)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
