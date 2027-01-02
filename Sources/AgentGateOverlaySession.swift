@@ -1,11 +1,10 @@
-import ApprovalKit
 import Foundation
 
 /// One non-activating HUD per request, shown only when a touch is needed.
 final class AgentGateOverlaySession {
     /// What the overlay prints as the command line.
     private let command: String
-    private let inputs: [AgentApprovalBody.Input]
+    private let inputs: [AuthRequestDetail]
     private let service: String
     private let kind: AuthRequestKind
     private let onReject: () -> Void

@@ -326,7 +326,7 @@ class SSHAgentServer {
             socketFD: clientSocket,
             service: "ssh-agent",
             requested: "approval.signing".localized + "  " + keyName,
-            kind: .secretAccess,
+            kind: .sshSigning,
             onReject: {
                 NSLog("SSHAgentServer: sign rejected from overlay — cancelling gate")
                 ownTouch.cancelGate()

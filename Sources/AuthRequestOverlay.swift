@@ -36,7 +36,8 @@ final class AuthRequestOverlay {
         user: String,
         service: String,
         command: String? = nil,
-        inputs: [AgentApprovalBody.Input] = [],
+        workingDirectory: String? = nil,
+        inputs: [AuthRequestDetail] = [],
         sshKeys: [String] = [],
         chooseKey: ((Int) -> Void)? = nil,
         kind: AuthRequestKind = .commandRun,
@@ -51,9 +52,10 @@ final class AuthRequestOverlay {
         state.user = user
         state.service = service
         state.arm = nil
-        state.command = command.map(Self.visible)
-        state.inputs = inputs.map { .init(title: Self.visible($0.title), content: Self.visible($0.content)) }
-        state.sshKeys = sshKeys.map(Self.visible)
+        state.command = command.map { Self.visible($0) }
+        state.workingDirectory = workingDirectory.map { Self.visible($0, singleLine: true) }
+        state.inputs = inputs
+        state.sshKeys = sshKeys.map { Self.visible($0) }
         state.selectedKey = sshKeys.count > 1 ? -1 : 0
         state.chooseKey = chooseKey
         state.kind = kind
@@ -129,12 +131,12 @@ final class AuthRequestOverlay {
 
     /// Replaces characters that are invisible or reorder their neighbours (control characters,
     /// bidi overrides, zero-width spaces) with a marker like `⟨U+202E⟩`.
-    nonisolated static func visible(_ text: String) -> String {
+    nonisolated static func visible(_ text: String, singleLine: Bool = false) -> String {
         var result = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
             let isPlain: Bool
             switch scalar.properties.generalCategory {
-            case .control: isPlain = scalar == "\n" || scalar == "\t"
+            case .control: isPlain = !singleLine && (scalar == "\n" || scalar == "\t")
             case .spaceSeparator: isPlain = scalar == " "
             case .format, .surrogate, .privateUse, .unassigned, .lineSeparator, .paragraphSeparator: isPlain = false
             default: isPlain = !scalar.properties.isDefaultIgnorableCodePoint && scalar != "\u{2800}"
@@ -173,6 +175,7 @@ final class AuthRequestOverlay {
         panel = nil
         onReject = nil
         state.command = nil
+        state.workingDirectory = nil
         state.inputs = []
         state.arm = nil
         state.sshKeys = []
@@ -222,7 +225,7 @@ final class AuthRequestOverlay {
         let size = panel.frame.size
         let x = visible.midX - size.width / 2
         // 24pt below the menu bar
-        let y = visible.maxY - size.height - 24
+        let y = visible.maxY - size.height - AuthRequestPanelMetrics.topInset
         panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
@@ -231,22 +234,40 @@ final class AuthRequestOverlay {
     /// command text up to `commandMaxHeight`, beyond that the pill scrolls.
     private func resizePanelForCurrentState() {
         guard let panel = panel else { return }
-        let M = AuthRequestPanelMetrics.self
-        let h: CGFloat
-        if let cmd = state.command, !cmd.isEmpty {
-            h = M.heightWithCommand + max(0, M.commandTextHeight(cmd) - 2 * M.commandLineHeight)
-                + M.inputsHeight(state.inputs)
-        } else {
-            h = M.heightCompact
-        }
+        let layout = AuthRequestPanelMetrics.layout(
+            command: state.command, hasDirectory: state.workingDirectory != nil,
+            inputs: state.inputs, hasKeys: !state.sshKeys.isEmpty, hasStart: state.arm != nil)
+        state.layout = layout
         var f = panel.frame
-        f.size = NSSize(width: AuthRequestPanelMetrics.width, height: h + (state.sshKeys.isEmpty ? 0 : 30) + (state.arm == nil ? 0 : 32))
+        f.size = NSSize(width: AuthRequestPanelMetrics.width, height: layout.height)
         panel.setFrame(f, display: true)
+    }
+}
+
+/// Only the app supplies help text. Wire inputs carry a title and content only.
+struct AuthRequestDetail {
+    let title: String
+    let content: String
+    let help: String?
+
+    init(title: String, content: String, help: String? = nil) {
+        self.title = AuthRequestOverlay.visible(title)
+        self.content = AuthRequestOverlay.visible(content)
+        self.help = help
+    }
+
+    static func sudo(for request: AgentApprovalBody) -> Self? {
+        guard request.agent, request.directSudo || request.allowSudo else { return nil }
+        return Self(title: "sudo", content: (request.directSudo ? "approval.direct" : "approval.tree").localized,
+                    help: "approval.sudo.help".localized)
     }
 }
 
 enum AuthRequestPanelMetrics {
     static let width: CGFloat = 440
+    static let topInset: CGFloat = 24
+    static let directorySpacing: CGFloat = 7
+    static let directoryHeight: CGFloat = 16
     static let heightCompact: CGFloat = 110
     /// Panel height with a command of up to two lines.
     static let heightWithCommand: CGFloat = 156
@@ -259,16 +280,38 @@ enum AuthRequestPanelMetrics {
     /// The panel grows with the command up to 40 % of the height of the
     /// smallest screen (~28 lines on a laptop), so typical commands are fully visible
     /// without scrolling; only beyond that the pill scrolls.
-    static var commandMaxHeight: CGFloat {
-        let screenHeight = NSScreen.screens.map(\.visibleFrame.height).min() ?? 800
-        return floor(screenHeight * 0.4)
-    }
+    static var screenHeight: CGFloat { NSScreen.screens.map(\.visibleFrame.height).min() ?? 800 }
+    static var commandMaxHeight: CGFloat { floor(screenHeight * 0.4) }
     /// Title, spacing and pill insets around the text of one input.
     static let inputChrome: CGFloat = 34
 
-    static func inputsHeight(_ inputs: [AgentApprovalBody.Input]) -> CGFloat {
+    struct Layout {
+        var height: CGFloat = heightCompact
+        var commandHeight: CGFloat = 0
+        var inputsHeight: CGFloat = 0
+    }
+
+    static func layout(command: String?, hasDirectory: Bool, inputs: [AuthRequestDetail],
+                       hasKeys: Bool, hasStart: Bool) -> Layout {
+        var layout = Layout()
+        if let command, !command.isEmpty {
+            layout.commandHeight = commandTextHeight(command)
+            if hasDirectory {
+                // Header, pill insets, footer and outer padding. The directory
+                // replaces the extra space previously reserved above the footer.
+                layout.height = 100 + layout.commandHeight
+            } else {
+                layout.height = heightWithCommand + max(0, layout.commandHeight - 2 * commandLineHeight)
+            }
+        }
+        if hasDirectory { layout.height += directorySpacing + directoryHeight }
+        if hasKeys { layout.height += 30 }
+        if hasStart { layout.height += 32 }
         let total = inputs.reduce(CGFloat(0)) { $0 + inputChrome + inputTextHeight($1.content, sharedBy: inputs.count) }
-        return min(total, commandMaxHeight * 0.8)
+        let available = max(0, screenHeight - topInset - layout.height)
+        layout.inputsHeight = min(total, commandMaxHeight * 0.8, available)
+        layout.height += layout.inputsHeight
+        return layout
     }
 
     /// All inputs together get a third of the screen height; beyond their share they scroll.
@@ -308,20 +351,40 @@ final class AuthRequestState: ObservableObject {
     @Published var arm: (() -> Void)?
     var chooseKey: ((Int) -> Void)?
     @Published var command: String? = nil
-    @Published var inputs: [AgentApprovalBody.Input] = []
+    @Published var workingDirectory: String?
+    @Published var layout = AuthRequestPanelMetrics.Layout()
+    @Published var inputs: [AuthRequestDetail] = []
     @Published var kind: AuthRequestKind = .commandRun
     @Published var timeout: TimeInterval = 30
     @Published var startedAt = ProcessInfo.processInfo.systemUptime
     @Published var status: Status = .waiting
 }
 
-/// What category of approval the overlay represents. Drives the visual
-/// treatment so the user can tell at-a-glance "agent wants to run a
-/// command" vs "agent wants to read a secret".
+/// Describe the operation independently of which client initiated it.
 enum AuthRequestKind {
-    case commandRun     // generic agent command (sudo, git, npm, ...)
-    case secretAccess   // imk get / read of API key / OTP / SSH key
-    case systemDialog   // macOS authorization dialog; closing = use password
+    case commandRun
+    case secretAccess
+    case sshSigning
+    case systemDialog
+
+    var usesKey: Bool { self == .secretAccess || self == .sshSigning }
+
+    var waitingTitle: String {
+        switch self {
+        case .sshSigning: return "auth.overlay.waiting.signing".localized
+        case .secretAccess: return "auth.overlay.waiting.secret".localized
+        case .commandRun, .systemDialog: return "auth.overlay.waiting".localized
+        }
+    }
+
+    var touchHint: String {
+        switch self {
+        case .sshSigning: return "auth.overlay.subtitle.touch.signing".localized
+        case .secretAccess: return "auth.overlay.subtitle.touch.secret".localized
+        case .systemDialog: return "auth.overlay.subtitle.touch.dialog".localized
+        case .commandRun: return "auth.overlay.subtitle.touch".localized
+        }
+    }
 }
 
 private struct AuthRequestView: View {
@@ -371,27 +434,41 @@ private struct AuthRequestView: View {
                         }.frame(height: 30)
                     }
                     if let cmd = state.command, !cmd.isEmpty {
-                        CommandPill(text: cmd, textHeight: AuthRequestPanelMetrics.commandTextHeight(cmd))
+                        CommandPill(text: cmd, textHeight: state.layout.commandHeight)
                             .padding(.top, 6)
+                    }
+                    if let directory = state.workingDirectory {
+                        WorkingDirectoryRow(path: directory)
+                            .padding(.top, AuthRequestPanelMetrics.directorySpacing)
                     }
                     if !state.inputs.isEmpty {
                         ScrollView(.vertical) {
                             VStack(alignment: .leading, spacing: 0) {
                                 ForEach(Array(state.inputs.enumerated()), id: \.offset) { _, input in
-                                    Text(input.title)
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        .help(input.title)
-                                        .frame(height: 14)
-                                        .padding(.top, 7)
-                                        .padding(.bottom, 3)
+                                    HStack(spacing: 4) {
+                                        Text(verbatim: input.title)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if input.help != nil {
+                                            Image(systemName: "info.circle")
+                                                .foregroundStyle(.secondary)
+                                                .accessibilityHidden(true)
+                                        }
+                                    }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .frame(height: 14)
+                                    .padding(.top, 7)
+                                    .padding(.bottom, 3)
+                                    .contentShape(Rectangle())
+                                    .help(input.help ?? input.title)
+                                    .accessibilityElement(children: .combine)
+                                    .accessibilityHint(Text(verbatim: input.help ?? ""))
                                     CommandPill(text: input.content, prompt: nil, textHeight: AuthRequestPanelMetrics
                                         .inputTextHeight(input.content, sharedBy: state.inputs.count))
                                 }
                             }
                         }
-                        .frame(height: AuthRequestPanelMetrics.inputsHeight(state.inputs))
+                        .frame(height: state.layout.inputsHeight)
                     }
                     Spacer(minLength: 6)
                     metaRow
@@ -496,9 +573,7 @@ private struct AuthRequestView: View {
         case .denied:    return "xmark.octagon.fill"
         case .timedOut:  return "clock.badge.xmark.fill"
         default:
-            // Distinct icon for secret-read so users don't muscle-memory
-            // approve a key access thinking it's a benign command run.
-            return state.kind == .secretAccess ? "key.fill" : "touchid"
+            return state.kind.usesKey ? "key.fill" : "touchid"
         }
     }
 
@@ -508,10 +583,7 @@ private struct AuthRequestView: View {
         case .denied:    return .red
         case .timedOut:  return .orange
         default:
-            // Orange/amber for secret access is a lightweight "watch out"
-            // signal. Blue stays for ordinary commands so the eye still
-            // notices the swap.
-            return state.kind == .secretAccess ? .orange : .blue
+            return state.kind.usesKey ? .orange : .blue
         }
     }
 
@@ -526,9 +598,7 @@ private struct AuthRequestView: View {
     private var headlineText: String {
         switch state.status {
         case .waiting:
-            return state.kind == .secretAccess
-                ? "auth.overlay.waiting.secret".localized
-                : "auth.overlay.waiting".localized
+            return state.kind.waitingTitle
         case .retrying(let r):       return String(format: "auth.overlay.retrying".localized, r)
         case .approved:              return "auth.overlay.approved".localized
         case .denied:                return "auth.overlay.denied".localized
@@ -539,11 +609,7 @@ private struct AuthRequestView: View {
     private var subheadlineText: String? {
         switch state.status {
         case .waiting, .retrying:
-            switch state.kind {
-            case .secretAccess: return "auth.overlay.subtitle.touch.secret".localized
-            case .systemDialog: return "auth.overlay.subtitle.touch.dialog".localized
-            case .commandRun:   return "auth.overlay.subtitle.touch".localized
-            }
+            return state.kind.touchHint
         // Fingerprint failed or timed out on a system dialog: tell the user
         // what to do next instead of leaving a bare "denied".
         case .denied, .timedOut:
@@ -604,6 +670,43 @@ private struct AuthIconView: View {
                 value: pulse
             )
             .onAppear { pulse = true }
+    }
+}
+
+private struct WorkingDirectoryRow: View {
+    let path: String
+
+    private var pathText: some View {
+        Text(verbatim: path)
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(.primary.opacity(0.8))
+            .fixedSize()
+            .textSelection(.enabled)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            ViewThatFits(in: .horizontal) {
+                pathText
+                HStack(spacing: 4) {
+                    ScrollView(.horizontal, showsIndicators: false) { pathText }
+                        .id(path)
+                    Image(systemName: "arrow.left.and.right")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: AuthRequestPanelMetrics.directoryHeight)
+        .help(path)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("approval.directory".localized))
+        .accessibilityValue(Text(verbatim: path))
     }
 }
 

@@ -416,7 +416,7 @@ class PAMSocketServer {
     // MARK: - Agent Approval Command
 
     private func prompt(_ fd: Int32, owner: DeviceActivityCoordinator.Token, user: String, service: String, command: String?,
-                        inputs: [AgentApprovalBody.Input] = [], kind: AuthRequestKind,
+                        workingDirectory: String? = nil, inputs: [AuthRequestDetail] = [], kind: AuthRequestKind,
                         ssh: Bool = false, task: UUID? = nil)
         -> (accepted: Bool, rejected: Bool, key: Data?, outcome: AuthorizationResult) {
         guard !Thread.isMainThread else { return (false, false, nil, .unavailable) }
@@ -429,7 +429,7 @@ class PAMSocketServer {
                 let keys = ssh ? SSHKeyCache.shared.entries : []
                 key = keys.count == 1 ? keys[0].publicKeyBlob : nil
                 AuthRequestOverlay.shared.show(user: user, service: service, command: command,
-                    inputs: inputs, sshKeys: keys.map(\.name), chooseKey: {
+                    workingDirectory: workingDirectory, inputs: inputs, sshKeys: keys.map(\.name), chooseKey: {
                         key = keys.indices.contains($0) ? keys[$0].publicKeyBlob : nil
                     },
                     kind: kind, timeout: 25, onReject: {
@@ -472,18 +472,15 @@ class PAMSocketServer {
         guard bleManager.readiness.wait() != nil else { reply("NOT_READY"); return }
         let socket = body.agent ? SSHAgentServer.shared.configuredSocket() : nil
         let usesImmurok = socket == SSHAgentServer.shared.socketPath
-        var inputs = [AgentApprovalBody.Input]()
+        var inputs = [AuthRequestDetail]()
         if let socket, !usesImmurok {
             inputs.append(.init(title: "SSH_AUTH_SOCK", content: socket))
         }
-        if body.directSudo || body.allowSudo {
-            inputs.append(.init(title: "sudo", content: (body.directSudo ? "approval.direct" : "approval.tree").localized))
-        }
+        if let sudo = AuthRequestDetail.sudo(for: body) { inputs.append(sudo) }
         if !body.references.isEmpty {
             let list = body.references.sorted { $0.key < $1.key }.map { "\($0.key) → \($0.value)" }
             inputs.append(.init(title: "imk://", content: list.joined(separator: "\n")))
         }
-        inputs.append(.init(title: "cwd", content: body.cwd))
         for input in body.inputs {
             if input.title == "stdin", ["pipe", "terminal"].contains(input.content) {
                 inputs.insert(.init(title: "stdin", content: ("approval." + input.content).localized), at: 0)
@@ -492,11 +489,11 @@ class PAMSocketServer {
             } else if input.title.hasPrefix("env file ") {
                 inputs.append(.init(title: "approval.file".localized, content: String(input.title.dropFirst(9)) + "\n" +
                     input.content.replacingOccurrences(of: "(hidden)", with: "approval.hidden".localized)))
-            } else { inputs.append(input) }
+            } else { inputs.append(.init(title: input.title, content: input.content)) }
         }
         let generation = ApprovalCooldown.shared.generation
         let result = prompt(fd, owner: activity, user: NSUserName(), service: body.agent ? "agent" : "imk-cli",
-                            command: body.command, inputs: inputs,
+                            command: body.command, workingDirectory: body.cwd, inputs: inputs,
                             kind: body.references.isEmpty ? AuthRequestOverlay.classify(command: body.command) : .secretAccess,
                             ssh: body.requestsSSH && usesImmurok)
         let ok = result.accepted && ApprovalCooldown.shared.begin(socket: fd, token: token, body: body, key: result.key, generation: generation)
